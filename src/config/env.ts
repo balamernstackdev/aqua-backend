@@ -1,0 +1,20 @@
+import dotenv from 'dotenv';
+import path from 'path';
+
+// Load local overrides first (.env.local written by `neon deploy`), then .env fallbacks.
+// dotenv does not overwrite already-defined environment variables.
+dotenv.config({ path: path.resolve(__dirname, '../../.env.local') });
+dotenv.config({ path: path.resolve(__dirname, '../../.env') });
+dotenv.config({ path: path.resolve(__dirname, '../../../.env.local') });
+dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
+
+export const env = {
+  port: Number(process.env.PORT || 4000),
+  nodeEnv: process.env.NODE_ENV || 'development',
+  databaseUrl: process.env.DATABASE_URL || '',
+  databaseUrlUnpooled: process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '',
+  neonBranch: process.env.NEON_BRANCH || '',
+  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5172,http://localhost:3000',
+  sessionSecret:
+    process.env.SESSION_SECRET || 'auro-water-dev-session-secret-change-in-production',
+};

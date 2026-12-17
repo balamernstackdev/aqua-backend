@@ -1,0 +1,85 @@
+import express, { NextFunction, Request, Response } from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import { env } from './config/env';
+import { healthRouter } from './routes/health';
+import { productsRouter } from './routes/products';
+import { categoriesRouter } from './routes/categories';
+import { brandsRouter } from './routes/brands';
+import { enquiriesRouter } from './routes/enquiries';
+import { authRouter } from './routes/auth';
+import { ordersRouter } from './routes/orders';
+import { b2bRouter } from './routes/b2b';
+import { sitemapRouter } from './routes/sitemap';
+import { adminRouter } from './routes/admin';
+
+export function createApp() {
+  const app = express();
+
+  app.use(helmet());
+
+  const allowedOrigins = env.corsOrigin
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error('CORS origin not allowed'));
+      },
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type'],
+      credentials: true,
+    })
+  );
+
+  app.use(express.json({ limit: '1mb' }));
+
+  app.use('/api/health', healthRouter);
+  app.use('/api/products', productsRouter);
+  app.use('/api/categories', categoriesRouter);
+  app.use('/api/brands', brandsRouter);
+  app.use('/api/enquiries', enquiriesRouter);
+  app.use('/api/auth', authRouter);
+  app.use('/api/orders', ordersRouter);
+  // app.use('/api/b2b-requests', b2bRouter);
+  app.use('/api/admin', adminRouter);
+  app.use('/sitemap.xml', sitemapRouter);
+
+  app.use((_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  // Global error handler — never expose internal stack traces or DB credentials
+  app.use((err: Error & { code?: string }, _req: Request, res: Response, _next: NextFunction) => {
+    console.error('[API Error]', err.message);
+
+    // Handle PostgreSQL connectivity issues honestly
+    if (
+      err.message.includes('DATABASE_URL is not configured') ||
+      err.code === 'ECONNREFUSED' ||
+      err.code === 'ENOTFOUND' ||
+      err.code === 'EAI_AGAIN' ||
+      err.code === 'ETIMEDOUT' ||
+      err.code === 'ECONNRESET' ||
+      err.code === '28P01' ||
+      err.code === '3D000'
+    ) {
+      res.status(503).json({
+        error: 'The catalogue database is currently unavailable. Please try again later or check server configuration.',
+      });
+      return;
+    }
+
+    res.status(500).json({
+      error: 'An unexpected server error occurred. Please try again.',
+    });
+  });
+
+  return app;
+}
