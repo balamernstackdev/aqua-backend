@@ -8,11 +8,15 @@ dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 dotenv.config({ path: path.resolve(__dirname, '../../../.env.local') });
 dotenv.config({ path: path.resolve(__dirname, '../../../.env') });
 
+function cleanEnvUrl(value?: string): string {
+  return (value || '').trim().replace(/^['"]|['"]$/g, '');
+}
+
 export const env = {
   port: Number(process.env.PORT || 4000),
   nodeEnv: process.env.NODE_ENV || 'development',
-  databaseUrl: process.env.DATABASE_URL || '',
-  databaseUrlUnpooled: process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '',
+  databaseUrl: cleanEnvUrl(process.env.DATABASE_URL),
+  databaseUrlUnpooled: cleanEnvUrl(process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL),
   neonBranch: process.env.NEON_BRANCH || '',
   corsOrigin:
     process.env.CORS_ORIGIN ||

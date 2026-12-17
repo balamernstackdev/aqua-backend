@@ -106,10 +106,23 @@ function createResilientStream(): net.Socket {
       const port = args[0];
       const host = args[1];
       const cb = typeof args[2] === 'function' ? (args[2] as () => void) : undefined;
-      return origConnect({ port, host, lookup: resilientLookup as unknown as net.LookupFunction }, cb);
+      return origConnect(
+        {
+          port,
+          host,
+          family: 4,
+          autoSelectFamily: false,
+          lookup: resilientLookup as unknown as net.LookupFunction,
+        } as net.TcpSocketConnectOpts,
+        cb
+      );
     }
     if (typeof args[0] === 'object' && args[0] !== null && !Array.isArray(args[0])) {
-      const connectOpts = { ...(args[0] as net.TcpSocketConnectOpts) };
+      const connectOpts: net.TcpSocketConnectOpts = {
+        ...(args[0] as net.TcpSocketConnectOpts),
+        family: 4,
+        autoSelectFamily: false,
+      };
       if (!connectOpts.lookup) {
         connectOpts.lookup = resilientLookup as unknown as net.LookupFunction;
       }
@@ -210,20 +223,82 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   throw lastErr;
 }
 
+function classifyDatabaseHost(rawUrl: string): 'empty' | 'localhost' | 'neon' | 'invalid' | 'external' {
+  if (!rawUrl) return 'empty';
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return 'localhost';
+    if (host.endsWith('.neon.tech') || host.includes('neon.tech')) return 'neon';
+    return 'external';
+  } catch {
+    return 'invalid';
+  }
+}
+
+function formatSafeDbError(err: unknown): { code: string; reason: string } {
+  const e = err as { code?: string; message?: string };
+  const code = e?.code || 'UNKNOWN';
+  const msg = e?.message || '';
+
+  if (code === 'ECONNREFUSED') {
+    return {
+      code,
+      reason: 'Connection refused by database port (check whether DATABASE_URL still points to localhost instead of Neon).',
+    };
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return { code, reason: 'DNS lookup failed for database hostname.' };
+  }
+  if (code === 'ETIMEDOUT' || msg.includes('timeout') || msg.includes('Connection terminated')) {
+    return { code, reason: 'TCP/SSL connection to PostgreSQL timed out.' };
+  }
+  if (code === '28P01' || msg.includes('password authentication failed')) {
+    return { code, reason: 'PostgreSQL authentication failed (verify user/password in DATABASE_URL).' };
+  }
+  if (code === '3D000') {
+    return { code, reason: 'Target PostgreSQL database name does not exist.' };
+  }
+  if (code === '42P01') {
+    return { code, reason: 'Database connected, but required tables have not been migrated yet.' };
+  }
+  if (
+    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    msg.toLowerCase().includes('certificate')
+  ) {
+    return { code, reason: 'TLS/SSL certificate verification failed.' };
+  }
+  return { code, reason: `Database connection failed (${code}).` };
+}
+
 export async function checkDatabaseConnection(): Promise<{
   connected: boolean;
   error?: string;
+  errorCode?: string;
+  dbHostKind: string;
+  reason?: string;
 }> {
+  const dbHostKind = classifyDatabaseHost(env.databaseUrl);
   if (!env.databaseUrl) {
-    return { connected: false, error: 'DATABASE_URL is not set' };
+    return {
+      connected: false,
+      error: 'DATABASE_URL is not set',
+      errorCode: 'MISSING_ENV',
+      dbHostKind,
+      reason: 'DATABASE_URL environment variable is not configured on the server.',
+    };
   }
   try {
     await query('SELECT 1 AS ok');
-    return { connected: true };
+    return { connected: true, dbHostKind };
   } catch (err) {
+    const safe = formatSafeDbError(err);
     return {
       connected: false,
       error: err instanceof Error ? err.message : 'Database connection failed',
+      errorCode: safe.code,
+      dbHostKind,
+      reason: safe.reason,
     };
   }
 }

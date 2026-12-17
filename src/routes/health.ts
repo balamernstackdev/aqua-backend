@@ -8,7 +8,7 @@ healthRouter.get('/', async (_req, res) => {
   const statusCode = db.connected ? 200 : 503;
 
   if (!db.connected) {
-    console.error('[health] database disconnected:', db.error);
+    console.error('[health] database disconnected:', db.errorCode, db.dbHostKind, db.error);
   }
 
   res.status(statusCode).json({
@@ -18,10 +18,9 @@ healthRouter.get('/', async (_req, res) => {
     ...(db.connected
       ? {}
       : {
-          reason:
-            db.error === 'DATABASE_URL is not set'
-              ? 'DATABASE_URL environment variable is not configured on the server.'
-              : 'Unable to reach PostgreSQL database from the API server.',
+          errorCode: db.errorCode,
+          dbHostKind: db.dbHostKind,
+          reason: db.reason || 'Unable to reach PostgreSQL database from the API server.',
         }),
     timestamp: new Date().toISOString(),
   });
