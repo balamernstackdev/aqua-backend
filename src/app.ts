@@ -15,25 +15,35 @@ import { adminRouter } from './routes/admin';
 
 export function createApp() {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.use(helmet());
 
-  const allowedOrigins = env.corsOrigin
-    .split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const DEFAULT_ALLOWED_ORIGINS = ['https://aqua-one-sigma.vercel.app'];
+  const allowedOrigins = Array.from(
+    new Set(
+      [...env.corsOrigin.split(','), ...DEFAULT_ALLOWED_ORIGINS]
+        .map((o) => o.trim().replace(/\/+$/, ''))
+        .filter(Boolean)
+    )
+  );
 
   app.use(
     cors({
       origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
+        const normalizedOrigin = origin ? origin.replace(/\/+$/, '') : '';
+        if (
+          !origin ||
+          allowedOrigins.includes('*') ||
+          allowedOrigins.includes(normalizedOrigin)
+        ) {
           callback(null, true);
           return;
         }
         callback(new Error('CORS origin not allowed'));
       },
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
       credentials: true,
     })
   );

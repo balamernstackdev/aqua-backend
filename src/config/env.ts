@@ -14,7 +14,9 @@ export const env = {
   databaseUrl: process.env.DATABASE_URL || '',
   databaseUrlUnpooled: process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '',
   neonBranch: process.env.NEON_BRANCH || '',
-  corsOrigin: process.env.CORS_ORIGIN || 'http://localhost:5172,http://localhost:3000',
+  corsOrigin:
+    process.env.CORS_ORIGIN ||
+    'http://localhost:5172,http://localhost:3000,https://aqua-one-sigma.vercel.app',
   sessionSecret:
     process.env.SESSION_SECRET || 'auro-water-dev-session-secret-change-in-production',
 };

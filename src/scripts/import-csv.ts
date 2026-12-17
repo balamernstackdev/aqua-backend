@@ -58,7 +58,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Spun cartridges, inline filters, RO membranes, pumps, SMPS, and housings.',
     description:
       'Replacement domestic filtration consumables and electrical spares including 10-inch sediment cartridges, carbon blocks, membranes, booster pumps, solenoid valves, and pre-filter housings.',
-    imageUrl: '/images/cat-spares.svg',
+    imageUrl: '/images/cat-spares.jpg',
     imageAlt: 'Domestic water purifier filters and spare parts',
     displayOrder: 3,
   },
@@ -66,7 +66,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Skid-mounted RO water plants from 100 LPH to 8000 LPH for institutions and industry.',
     description:
       'Commercial and industrial reverse osmosis water treatment plants engineered for offices, schools, hotels, hospitals, and manufacturing facilities.',
-    imageUrl: '/images/cat-industrial.svg',
+    imageUrl: '/images/cat-industrial.jpg',
     imageAlt: 'Commercial and industrial reverse osmosis water plant',
     displayOrder: 4,
   },
@@ -74,7 +74,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: '4040/8040 membranes, FRP vessels, high-pressure pumps, dosing kits, and panels.',
     description:
       'Industrial RO plant components including 4040 and 8040 membrane elements, FRP housings, vertical multistage pumps, dosing pumps, control panels, and flow instrumentation.',
-    imageUrl: '/images/cat-spares.svg',
+    imageUrl: '/images/cat-spares.jpg',
     imageAlt: 'Industrial RO membranes, vessels, and spare components',
     displayOrder: 5,
   },
@@ -82,7 +82,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Floor-standing, tabletop, bottleless dispensers, and stainless-steel water coolers.',
     description:
       'Hot, normal, and cold drinking water dispensers alongside stainless-steel commercial storage coolers for workplaces, schools, and clinics.',
-    imageUrl: '/images/cat-spares.svg',
+    imageUrl: '/images/cat-dispensers.jpg',
     imageAlt: 'Drinking water dispensers and commercial water coolers',
     displayOrder: 6,
   },
@@ -90,7 +90,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Whole-house softeners, iron removal filters, sand/carbon vessels, and DM plants.',
     description:
       'Water treatment vessels and softening systems designed for hard borewell water, iron reduction, turbidity pre-treatment, and industrial demineralization.',
-    imageUrl: '/images/cat-industrial.svg',
+    imageUrl: '/images/cat-industrial.jpg',
     imageAlt: 'Water softeners and pressure vessel treatment plants',
     displayOrder: 7,
   },
@@ -98,7 +98,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Domestic, whole-house, commercial, and industrial hollow-fiber UF skids.',
     description:
       'Ultrafiltration (UF) systems for point-of-use kitchens, whole-house sediment and microbial barrier filtration, and industrial RO pre-treatment.',
-    imageUrl: '/images/cat-industrial.svg',
+    imageUrl: '/images/cat-industrial.jpg',
     imageAlt: 'Hollow-fiber ultrafiltration water systems',
     displayOrder: 8,
   },
