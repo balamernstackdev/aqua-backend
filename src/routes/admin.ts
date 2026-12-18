@@ -5,6 +5,7 @@ import { getPool, query } from '../db/pool';
 import { requireAdmin } from '../middleware/auth';
 import { sanitizeMultiline, sanitizeText, slugify } from '../utils/sanitize';
 import { invalidateCatalogueCache } from '../utils/catalogueCache';
+import { generateSeoAeoGeoForAllProducts } from '../utils/seoGenerator';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
@@ -137,22 +138,20 @@ async function replaceProductImages(
   if (clean.length === 0) return;
 
   const hasPrimary = clean.some((img) => img.isPrimary);
-  for (let i = 0; i < clean.length; i++) {
-    const img = clean[i];
-    await client.query(
-      `
-      INSERT INTO product_images (product_id, image_url, alt_text, is_primary, display_order)
-      VALUES ($1, $2, $3, $4, $5)
-      `,
-      [
-        productId,
-        sanitizeText(img.url),
-        sanitizeText(img.alt || productName) || productName,
-        hasPrimary ? Boolean(img.isPrimary) : i === 0,
-        i,
-      ]
-    );
-  }
+  await client.query(
+    `
+    INSERT INTO product_images (product_id, image_url, alt_text, is_primary, display_order)
+    SELECT $1, u.url, u.alt, u.is_primary, u.display_order
+    FROM UNNEST($2::text[], $3::text[], $4::boolean[], $5::int[]) AS u(url, alt, is_primary, display_order)
+    `,
+    [
+      productId,
+      clean.map((img) => sanitizeText(img.url)),
+      clean.map((img) => sanitizeText(img.alt || productName) || productName),
+      clean.map((img, i) => (hasPrimary ? Boolean(img.isPrimary) : i === 0)),
+      clean.map((_, i) => i),
+    ]
+  );
 }
 
 async function replaceProductSpecs(
@@ -161,16 +160,22 @@ async function replaceProductSpecs(
   specs: Array<z.infer<typeof specInputSchema>>
 ) {
   await client.query('DELETE FROM product_specifications WHERE product_id = $1', [productId]);
-  for (let i = 0; i < specs.length; i++) {
-    const sp = specs[i];
-    await client.query(
-      `
-      INSERT INTO product_specifications (product_id, spec_group, spec_key, spec_value, display_order)
-      VALUES ($1, $2, $3, $4, $5)
-      `,
-      [productId, sanitizeText(sp.group || 'General'), sanitizeText(sp.key), sanitizeText(sp.value), i]
-    );
-  }
+  if (specs.length === 0) return;
+
+  await client.query(
+    `
+    INSERT INTO product_specifications (product_id, spec_group, spec_key, spec_value, display_order)
+    SELECT $1, s.grp, s.key, s.val, s.display_order
+    FROM UNNEST($2::text[], $3::text[], $4::text[], $5::int[]) AS s(grp, key, val, display_order)
+    `,
+    [
+      productId,
+      specs.map((sp) => sanitizeText(sp.group || 'General')),
+      specs.map((sp) => sanitizeText(sp.key)),
+      specs.map((sp) => sanitizeText(sp.value)),
+      specs.map((_, i) => i),
+    ]
+  );
 }
 
 async function replaceProductVariants(
@@ -727,6 +732,27 @@ adminRouter.get('/products/:id', async (req: Request, res: Response, next: NextF
   }
 });
 
+// POST /api/admin/products/generate-seo
+adminRouter.post(
+  '/products/generate-seo',
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const overwrite = Boolean(req.body?.overwrite);
+      const result = await generateSeoAeoGeoForAllProducts({
+        overwrite,
+        pool: getPool(),
+      });
+      res.json({
+        success: true,
+        overwrite,
+        ...result,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
 // POST /api/admin/products
 adminRouter.post('/products', async (req: Request, res: Response, next: NextFunction) => {
   const parsed = productUpsertSchema.safeParse(req.body);
@@ -1028,6 +1054,116 @@ adminRouter.delete('/products/:id', async (req: Request, res: Response, next: Ne
 });
 
 // ==================== VARIANTS ====================
+
+// GET /api/admin/variants — list all product variants across the catalogue
+adminRouter.get('/variants', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
+    const status = typeof req.query.status === 'string' ? req.query.status : 'all';
+    const productId = Number(req.query.productId) || 0;
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.max(1, Math.min(200, Number(req.query.limit) || 25));
+    const offset = (page - 1) * limit;
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (q) {
+      params.push(`%${q}%`);
+      const idx = params.length;
+      conditions.push(
+        `(COALESCE(pv.variant_name, '') ILIKE $${idx} OR COALESCE(pv.sku, '') ILIKE $${idx} OR pv.attributes::text ILIKE $${idx} OR p.name ILIKE $${idx} OR p.slug ILIKE $${idx})`
+      );
+    }
+    if (productId > 0) {
+      params.push(productId);
+      conditions.push(`pv.product_id = $${params.length}`);
+    }
+    if (status === 'active') {
+      conditions.push('pv.is_active = TRUE');
+    } else if (status === 'inactive') {
+      conditions.push('pv.is_active = FALSE');
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const countRes = await query<{ total: string }>(
+      `
+      SELECT COUNT(*)::text AS total
+      FROM product_variants pv
+      INNER JOIN products p ON p.id = pv.product_id
+      ${whereClause}
+      `,
+      params
+    );
+    const total = Number(countRes.rows[0]?.total || 0);
+
+    const rowsRes = await query<{
+      id: number;
+      product_id: number;
+      product_name: string;
+      product_slug: string;
+      category_name: string;
+      brand_name: string;
+      sku: string | null;
+      variant_name: string | null;
+      attributes: Record<string, string>;
+      unit_price: string | null;
+      availability_status: string;
+      stock_quantity: number | null;
+      is_default: boolean;
+      is_active: boolean;
+      display_order: number;
+      updated_at: string;
+    }>(
+      `
+      SELECT
+        pv.id, pv.product_id, p.name AS product_name, p.slug AS product_slug,
+        c.name AS category_name, b.name AS brand_name,
+        pv.sku, pv.variant_name, pv.attributes, pv.unit_price,
+        pv.availability_status, pv.stock_quantity, pv.is_default, pv.is_active,
+        pv.display_order, pv.updated_at
+      FROM product_variants pv
+      INNER JOIN products p ON p.id = pv.product_id
+      INNER JOIN categories c ON c.id = p.category_id
+      INNER JOIN brands b ON b.id = p.brand_id
+      ${whereClause}
+      ORDER BY p.name ASC, pv.is_default DESC, pv.display_order ASC, pv.id ASC
+      LIMIT $${params.length + 1} OFFSET $${params.length + 2}
+      `,
+      [...params, limit, offset]
+    );
+
+    res.json({
+      items: rowsRes.rows.map((v) => ({
+        id: v.id,
+        productId: v.product_id,
+        productName: v.product_name,
+        productSlug: v.product_slug,
+        categoryName: v.category_name,
+        brandName: v.brand_name,
+        sku: v.sku,
+        variantName: v.variant_name,
+        attributes: v.attributes || {},
+        unitPrice: v.unit_price != null ? Number(v.unit_price) : null,
+        availabilityStatus: v.availability_status,
+        stockQuantity: v.stock_quantity,
+        isDefault: v.is_default,
+        isActive: v.is_active,
+        displayOrder: v.display_order,
+        updatedAt: v.updated_at,
+      })),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
 // GET /api/admin/products/:productId/variants
 adminRouter.get('/products/:productId/variants', async (req: Request, res: Response, next: NextFunction) => {
@@ -1546,6 +1682,7 @@ adminRouter.delete('/brands/:id', async (req: Request, res: Response, next: Next
 adminRouter.get('/orders', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const status = typeof req.query.status === 'string' ? req.query.status : '';
+    const paymentStatus = typeof req.query.paymentStatus === 'string' ? req.query.paymentStatus : '';
     const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
 
     const conditions: string[] = [];
@@ -1554,6 +1691,10 @@ adminRouter.get('/orders', async (req: Request, res: Response, next: NextFunctio
     if (status) {
       params.push(status);
       conditions.push(`o.order_status = $${params.length}`);
+    }
+    if (paymentStatus) {
+      params.push(paymentStatus);
+      conditions.push(`o.payment_status = $${params.length}`);
     }
     if (q) {
       params.push(`%${q}%`);
@@ -1587,13 +1728,31 @@ adminRouter.get('/orders', async (req: Request, res: Response, next: NextFunctio
       paid_at: string | null;
       created_at: string;
       item_count: string;
+      items_preview: Array<{
+        productName: string;
+        variantLabel: string | null;
+        sku: string | null;
+        quantity: number;
+      }> | null;
     }>(
       `
       SELECT
         o.id, o.order_number, o.user_id, o.customer_name, o.customer_email, o.mobile_number,
         o.shipping_address, o.city_area, o.pincode, o.company_name, o.gst_number,
         o.payment_method, o.payment_status, o.order_status, o.subtotal_amount, o.currency, o.notes, o.created_at,
-        COALESCE(SUM(oi.quantity), 0)::text AS item_count
+        COALESCE(SUM(oi.quantity), 0)::text AS item_count,
+        COALESCE(
+          JSON_AGG(
+            JSON_BUILD_OBJECT(
+              'productName', oi.product_name,
+              'variantLabel', oi.variant_label,
+              'sku', oi.sku,
+              'quantity', oi.quantity
+            )
+            ORDER BY oi.id ASC
+          ) FILTER (WHERE oi.id IS NOT NULL),
+          '[]'::json
+        ) AS items_preview
       FROM orders o
       LEFT JOIN order_items oi ON oi.order_id = o.id
       ${where}
@@ -1624,6 +1783,7 @@ adminRouter.get('/orders', async (req: Request, res: Response, next: NextFunctio
         currency: o.currency,
         notes: o.notes,
         itemCount: Number(o.item_count || 0),
+        itemsPreview: Array.isArray(o.items_preview) ? o.items_preview : [],
         createdAt: o.created_at,
       })),
     });
@@ -1807,8 +1967,26 @@ adminRouter.patch('/orders/:id', async (req: Request, res: Response, next: NextF
 
 // ==================== ENQUIRIES & B2B ====================
 
-adminRouter.get('/enquiries', async (_req: Request, res: Response, next: NextFunction) => {
+adminRouter.get('/enquiries', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
+    const status = typeof req.query.status === 'string' ? req.query.status : '';
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (status) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const idx = params.length;
+      conditions.push(
+        `(name ILIKE $${idx} OR mobile_number ILIKE $${idx} OR city_area ILIKE $${idx} OR COALESCE(product_name_snapshot, '') ILIKE $${idx} OR COALESCE(message, '') ILIKE $${idx})`
+      );
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
     const result = await query<{
       id: number;
       name: string;
@@ -1821,7 +1999,7 @@ adminRouter.get('/enquiries', async (_req: Request, res: Response, next: NextFun
       source_page: string | null;
       status: string;
       created_at: string;
-    }>('SELECT * FROM enquiries ORDER BY created_at DESC LIMIT 100');
+    }>(`SELECT * FROM enquiries ${where} ORDER BY created_at DESC LIMIT 150`, params);
 
     res.json({
       items: result.rows.map((e) => ({
@@ -1865,8 +2043,44 @@ adminRouter.patch('/enquiries/:id', async (req: Request, res: Response, next: Ne
   }
 });
 
-adminRouter.get('/b2b-requests', async (_req: Request, res: Response, next: NextFunction) => {
+adminRouter.delete('/enquiries/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid enquiry ID.' });
+      return;
+    }
+    const del = await query<{ id: number }>('DELETE FROM enquiries WHERE id = $1 RETURNING id', [id]);
+    if (!del.rows[0]) {
+      res.status(404).json({ error: 'Enquiry not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.get('/b2b-requests', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
+    const status = typeof req.query.status === 'string' ? req.query.status : '';
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (status) {
+      params.push(status);
+      conditions.push(`status = $${params.length}`);
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const idx = params.length;
+      conditions.push(
+        `(company_name ILIKE $${idx} OR contact_name ILIKE $${idx} OR mobile_number ILIKE $${idx} OR email ILIKE $${idx} OR city_area ILIKE $${idx})`
+      );
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
     const result = await query<{
       id: number;
       company_name: string;
@@ -1880,7 +2094,7 @@ adminRouter.get('/b2b-requests', async (_req: Request, res: Response, next: Next
       message: string | null;
       status: string;
       created_at: string;
-    }>('SELECT * FROM b2b_service_requests ORDER BY created_at DESC LIMIT 100');
+    }>(`SELECT * FROM b2b_service_requests ${where} ORDER BY created_at DESC LIMIT 150`, params);
 
     res.json({
       items: result.rows.map((r) => ({
@@ -1925,17 +2139,51 @@ adminRouter.patch('/b2b-requests/:id', async (req: Request, res: Response, next:
   }
 });
 
+adminRouter.delete('/b2b-requests/:id', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid B2B request ID.' });
+      return;
+    }
+    const del = await query<{ id: number }>(
+      'DELETE FROM b2b_service_requests WHERE id = $1 RETURNING id',
+      [id]
+    );
+    if (!del.rows[0]) {
+      res.status(404).json({ error: 'B2B request not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // ==================== USERS ====================
 
 adminRouter.get('/users', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
+    const roleFilter = typeof req.query.role === 'string' ? req.query.role : '';
+    const accountTypeFilter = typeof req.query.accountType === 'string' ? req.query.accountType : '';
+    const conditions: string[] = [];
     const params: unknown[] = [];
-    let where = '';
+
     if (q) {
       params.push(`%${q}%`);
-      where = `WHERE (u.full_name ILIKE $1 OR u.email ILIKE $1 OR u.mobile_number ILIKE $1)`;
+      const idx = params.length;
+      conditions.push(`(u.full_name ILIKE $${idx} OR u.email ILIKE $${idx} OR u.mobile_number ILIKE $${idx})`);
     }
+    if (roleFilter === 'customer' || roleFilter === 'admin') {
+      params.push(roleFilter);
+      conditions.push(`u.role = $${params.length}`);
+    }
+    if (accountTypeFilter === 'individual' || accountTypeFilter === 'b2b') {
+      params.push(accountTypeFilter);
+      conditions.push(`u.account_type = $${params.length}`);
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
     const result = await query<{
       id: number;

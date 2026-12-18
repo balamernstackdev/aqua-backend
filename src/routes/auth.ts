@@ -305,12 +305,54 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         pincode: string;
         created_at: string;
         item_count: string;
+        items_preview: Array<{
+          id: number;
+          productName: string;
+          productSlug: string;
+          variantLabel: string | null;
+          sku: string | null;
+          quantity: number;
+          unitPrice: number | string | null;
+          lineTotal: number | string | null;
+          productImageUrl: string | null;
+        }>;
       }>(
         `
         SELECT
           o.id, o.order_number, o.payment_method, o.payment_status, o.order_status,
           o.subtotal_amount, o.currency, o.shipping_address, o.city_area, o.pincode, o.created_at,
-          COALESCE(SUM(oi.quantity), 0)::text AS item_count
+          COALESCE(SUM(oi.quantity), 0)::text AS item_count,
+          COALESCE(
+            (
+              SELECT json_agg(
+                json_build_object(
+                  'id', oi2.id,
+                  'productName', oi2.product_name,
+                  'productSlug', oi2.product_slug,
+                  'variantLabel', oi2.variant_label,
+                  'sku', oi2.sku,
+                  'quantity', oi2.quantity,
+                  'unitPrice', oi2.unit_price,
+                  'lineTotal', oi2.line_total,
+                  'productImageUrl', pi.image_url
+                )
+                ORDER BY oi2.id ASC
+              )
+              FROM order_items oi2
+              LEFT JOIN products p2
+                ON (oi2.product_id IS NOT NULL AND p2.id = oi2.product_id)
+                OR (oi2.product_id IS NULL AND p2.slug = oi2.product_slug)
+              LEFT JOIN LATERAL (
+                SELECT image_url
+                FROM product_images
+                WHERE product_id = p2.id
+                ORDER BY is_primary DESC, display_order ASC, id ASC
+                LIMIT 1
+              ) pi ON TRUE
+              WHERE oi2.order_id = o.id
+            ),
+            '[]'::json
+          ) AS items_preview
         FROM orders o
         LEFT JOIN order_items oi ON oi.order_id = o.id
         WHERE o.user_id = $1
@@ -407,6 +449,19 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         cityArea: o.city_area,
         pincode: o.pincode,
         itemCount: Number(o.item_count || 0),
+        itemsPreview: Array.isArray(o.items_preview)
+          ? o.items_preview.map((it) => ({
+              id: Number(it.id),
+              productName: it.productName,
+              productSlug: it.productSlug,
+              variantLabel: it.variantLabel ?? null,
+              sku: it.sku ?? null,
+              quantity: Number(it.quantity || 1),
+              unitPrice: it.unitPrice != null ? Number(it.unitPrice) : null,
+              lineTotal: it.lineTotal != null ? Number(it.lineTotal) : null,
+              productImageUrl: it.productImageUrl ?? null,
+            }))
+          : [],
         createdAt: o.created_at,
       })),
       b2bRequests: b2bRes.rows.map((b) => ({
@@ -844,6 +899,75 @@ authRouter.patch('/addresses/:id/default', requireAuth, async (req: Request, res
       return;
     }
     res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/auth/addresses/:id
+authRouter.patch('/addresses/:id', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid address ID.' });
+      return;
+    }
+
+    const parsed = addressInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid address details.' });
+      return;
+    }
+
+    const d = parsed.data;
+    const userId = req.authUser!.id;
+
+    if (d.isDefault) {
+      await query('UPDATE user_addresses SET is_default = FALSE WHERE user_id = $1 AND id <> $2', [userId, id]);
+    }
+
+    const upd = await query<{
+      id: number;
+      label: string;
+      recipient_name: string;
+      mobile_number: string;
+      email: string | null;
+      shipping_address: string;
+      state_name: string;
+      city_name: string;
+      pincode: string;
+      is_default: boolean;
+      updated_at: string;
+    }>(
+      `
+      UPDATE user_addresses
+      SET label = $1, recipient_name = $2, mobile_number = $3, email = $4,
+          shipping_address = $5, state_name = $6, city_name = $7, pincode = $8,
+          is_default = $9, updated_at = NOW()
+      WHERE id = $10 AND user_id = $11
+      RETURNING id, label, recipient_name, mobile_number, email, shipping_address,
+                state_name, city_name, pincode, is_default, updated_at
+      `,
+      [
+        sanitizeText(d.label),
+        sanitizeText(d.recipientName),
+        normalizeMobile(d.mobileNumber),
+        d.email ? sanitizeText(d.email).toLowerCase() : null,
+        sanitizeText(d.shippingAddress),
+        sanitizeText(d.stateName),
+        sanitizeText(d.cityName),
+        sanitizeText(d.pincode),
+        d.isDefault,
+        id,
+        userId,
+      ]
+    );
+
+    if (!upd.rows[0]) {
+      res.status(404).json({ error: 'Address not found.' });
+      return;
+    }
+    res.json({ address: formatAddressRow(upd.rows[0]) });
   } catch (err) {
     next(err);
   }
