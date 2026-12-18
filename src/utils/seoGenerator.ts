@@ -352,11 +352,21 @@ export function buildProductSeoAeoGeo(product: SeoProductSource): GeneratedSeoAe
     });
   } else {
     const appSpec = product.specs.find((s) =>
-      ['APPLICATION', 'USED IN', 'SUITABLE FOR'].includes(cleanStr(s.key).toUpperCase())
+      ['USED IN', 'SUITABLE FOR', 'APPLICATION'].includes(cleanStr(s.key).toUpperCase())
     );
-    if (appSpec || product.warrantyDetails || product.serviceDetails) {
+    if (product.useCases.length > 0 || appSpec || product.warrantyDetails || product.serviceDetails) {
+      const appVal = appSpec
+        ? cleanStr(appSpec.value)
+            .replace(/^USED\s+FOR\s+/i, '')
+            .replace(/^SUITABLE\s+FOR\s+/i, 'suitable for ')
+        : '';
+      const formattedApp =
+        appVal && appVal === appVal.toUpperCase() ? appVal.toLowerCase() : appVal;
       const compatParts = [
-        appSpec ? `${formatSpecLabel(appSpec.key)}: ${cleanStr(appSpec.value)}.` : '',
+        product.useCases.length > 0
+          ? `${name} is recommended for ${product.useCases.slice(0, 4).join(', ')}.`
+          : '',
+        formattedApp ? `Typical usage: ${formattedApp.replace(/\.$/, '')}.` : '',
         product.warrantyDetails ? `Warranty: ${cleanStr(product.warrantyDetails)}.` : '',
         product.serviceDetails ? `Service: ${cleanStr(product.serviceDetails)}.` : '',
       ].filter(Boolean);
