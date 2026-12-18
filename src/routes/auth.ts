@@ -46,11 +46,15 @@ const signupSchema = z.object({
   companyName: z.string().trim().max(160).optional().default(''),
   gstNumber: z.string().trim().max(30).optional().default(''),
   cityArea: z.string().trim().max(140).optional().default(''),
+  acceptedTerms: z
+    .boolean()
+    .refine((v) => v === true, 'Please agree to the Terms & Conditions and Privacy Policy.'),
 });
 
 const signinSchema = z.object({
   email: z.string().trim().email('Please enter a valid email address.'),
   password: z.string().min(1, 'Please enter your password.'),
+  rememberMe: z.boolean().optional().default(true),
 });
 
 const updateProfileSchema = z.object({
@@ -77,6 +81,8 @@ function formatUserRow(user: {
   gst_number: string | null;
   city_area: string | null;
   is_active?: boolean;
+  terms_accepted_at?: string | null;
+  privacy_accepted_at?: string | null;
   created_at?: string;
 }) {
   return {
@@ -90,6 +96,8 @@ function formatUserRow(user: {
     gstNumber: user.gst_number,
     cityArea: user.city_area,
     isActive: user.is_active ?? true,
+    termsAcceptedAt: user.terms_accepted_at ?? null,
+    privacyAcceptedAt: user.privacy_accepted_at ?? null,
     createdAt: user.created_at,
   };
 }
@@ -135,15 +143,18 @@ authRouter.post('/signup', authLimiter, async (req: Request, res: Response, next
       gst_number: string | null;
       city_area: string | null;
       is_active: boolean;
+      terms_accepted_at: string | null;
+      privacy_accepted_at: string | null;
       created_at: string;
     }>(
       `
       INSERT INTO users (
         full_name, email, mobile_number, password_hash,
-        role, account_type, company_name, gst_number, city_area, is_active
+        role, account_type, company_name, gst_number, city_area,
+        is_active, terms_accepted_at, privacy_accepted_at
       )
-      VALUES ($1, $2, $3, $4, 'customer', $5, $6, $7, $8, TRUE)
-      RETURNING id, full_name, email, mobile_number, role, account_type, company_name, gst_number, city_area, is_active, created_at
+      VALUES ($1, $2, $3, $4, 'customer', $5, $6, $7, $8, TRUE, NOW(), NOW())
+      RETURNING id, full_name, email, mobile_number, role, account_type, company_name, gst_number, city_area, is_active, terms_accepted_at, privacy_accepted_at, created_at
       `,
       [
         sanitizeText(data.fullName),
@@ -226,7 +237,7 @@ authRouter.post('/signin', authLimiter, async (req: Request, res: Response, next
       role: user.role,
       accountType: user.account_type,
     });
-    setSessionCookie(res, token);
+    setSessionCookie(res, token, parsed.data.rememberMe);
 
     res.json({
       user: formatUserRow(user),
@@ -280,7 +291,7 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
       return;
     }
 
-    const [ordersRes, b2bRes, enquiriesRes] = await Promise.all([
+    const [ordersRes, b2bRes, enquiriesRes, addressesRes] = await Promise.all([
       query<{
         id: number;
         order_number: string;
@@ -344,10 +355,46 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         `,
         [user.id]
       ),
+      query<{
+        id: number;
+        label: string;
+        recipient_name: string;
+        mobile_number: string;
+        email: string | null;
+        shipping_address: string;
+        state_name: string;
+        city_name: string;
+        pincode: string;
+        is_default: boolean;
+        updated_at: string;
+      }>(
+        `
+        SELECT id, label, recipient_name, mobile_number, email, shipping_address,
+               state_name, city_name, pincode, is_default, updated_at
+        FROM user_addresses
+        WHERE user_id = $1
+        ORDER BY is_default DESC, updated_at DESC, id DESC
+        LIMIT 20
+        `,
+        [user.id]
+      ),
     ]);
 
     res.json({
       user: formatUserRow(user),
+      addresses: addressesRes.rows.map((a) => ({
+        id: a.id,
+        label: a.label,
+        recipientName: a.recipient_name,
+        mobileNumber: a.mobile_number,
+        email: a.email,
+        shippingAddress: a.shipping_address,
+        stateName: a.state_name,
+        cityName: a.city_name,
+        pincode: a.pincode,
+        isDefault: a.is_default,
+        updatedAt: a.updated_at,
+      })),
       orders: ordersRes.rows.map((o) => ({
         id: o.id,
         orderNumber: o.order_number,
@@ -510,12 +557,15 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
       subtotal_amount: string | null;
       currency: string;
       notes: string | null;
+      razorpay_payment_id: string | null;
+      paid_at: string | null;
       created_at: string;
     }>(
       `
       SELECT id, order_number, user_id, customer_name, customer_email, mobile_number,
              shipping_address, city_area, pincode, company_name, gst_number,
-             payment_method, payment_status, order_status, subtotal_amount, currency, notes, created_at
+             payment_method, payment_status, order_status, subtotal_amount, currency, notes,
+             razorpay_payment_id, paid_at, created_at
       FROM orders
       WHERE order_number = $1
       LIMIT 1
@@ -573,6 +623,8 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
         subtotalAmount: order.subtotal_amount != null ? Number(order.subtotal_amount) : null,
         currency: order.currency,
         notes: order.notes,
+        razorpayPaymentId: order.razorpay_payment_id,
+        paidAt: order.paid_at,
         createdAt: order.created_at,
         items: itemsRes.rows.map((it) => ({
           id: it.id,
@@ -588,6 +640,232 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
         })),
       },
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const addressInputSchema = z.object({
+  label: z.string().trim().min(1).max(60).optional().default('Home'),
+  recipientName: z.string().trim().min(2, 'Recipient name is required.').max(120),
+  mobileNumber: mobileSchema,
+  email: z.string().trim().email('Invalid email.').max(180).optional().or(z.literal('')),
+  shippingAddress: z.string().trim().min(6, 'Street address is required.').max(500),
+  stateName: z.string().trim().max(120).optional().default(''),
+  cityName: z.string().trim().max(120).optional().default(''),
+  pincode: z.string().trim().min(4, 'PIN / postal code is required.').max(20),
+  isDefault: z.boolean().optional().default(true),
+});
+
+function formatAddressRow(a: {
+  id: number;
+  label: string;
+  recipient_name: string;
+  mobile_number: string;
+  email: string | null;
+  shipping_address: string;
+  state_name: string;
+  city_name: string;
+  pincode: string;
+  is_default: boolean;
+  updated_at: string;
+}) {
+  return {
+    id: a.id,
+    label: a.label,
+    recipientName: a.recipient_name,
+    mobileNumber: a.mobile_number,
+    email: a.email,
+    shippingAddress: a.shipping_address,
+    stateName: a.state_name,
+    cityName: a.city_name,
+    pincode: a.pincode,
+    isDefault: a.is_default,
+    updatedAt: a.updated_at,
+  };
+}
+
+// GET /api/auth/addresses
+authRouter.get('/addresses', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const result = await query<{
+      id: number;
+      label: string;
+      recipient_name: string;
+      mobile_number: string;
+      email: string | null;
+      shipping_address: string;
+      state_name: string;
+      city_name: string;
+      pincode: string;
+      is_default: boolean;
+      updated_at: string;
+    }>(
+      `
+      SELECT id, label, recipient_name, mobile_number, email, shipping_address,
+             state_name, city_name, pincode, is_default, updated_at
+      FROM user_addresses
+      WHERE user_id = $1
+      ORDER BY is_default DESC, updated_at DESC, id DESC
+      `,
+      [req.authUser!.id]
+    );
+    res.json({ items: result.rows.map(formatAddressRow) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/auth/addresses
+authRouter.post('/addresses', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = addressInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid address details.' });
+      return;
+    }
+
+    const d = parsed.data;
+    const userId = req.authUser!.id;
+    const cleanAddr = sanitizeText(d.shippingAddress);
+    const cleanPin = sanitizeText(d.pincode);
+
+    if (d.isDefault) {
+      await query('UPDATE user_addresses SET is_default = FALSE WHERE user_id = $1', [userId]);
+    }
+
+    const existingRes = await query<{ id: number }>(
+      `
+      SELECT id
+      FROM user_addresses
+      WHERE user_id = $1
+        AND LOWER(TRIM(shipping_address)) = LOWER($2)
+        AND TRIM(pincode) = $3
+      LIMIT 1
+      `,
+      [userId, cleanAddr, cleanPin]
+    );
+
+    const savedRes = existingRes.rows[0]
+      ? await query<{
+          id: number;
+          label: string;
+          recipient_name: string;
+          mobile_number: string;
+          email: string | null;
+          shipping_address: string;
+          state_name: string;
+          city_name: string;
+          pincode: string;
+          is_default: boolean;
+          updated_at: string;
+        }>(
+          `
+          UPDATE user_addresses
+          SET label = $1, recipient_name = $2, mobile_number = $3, email = $4,
+              shipping_address = $5, state_name = $6, city_name = $7, pincode = $8,
+              is_default = $9, updated_at = NOW()
+          WHERE id = $10 AND user_id = $11
+          RETURNING id, label, recipient_name, mobile_number, email, shipping_address,
+                    state_name, city_name, pincode, is_default, updated_at
+          `,
+          [
+            sanitizeText(d.label),
+            sanitizeText(d.recipientName),
+            normalizeMobile(d.mobileNumber),
+            d.email ? sanitizeText(d.email).toLowerCase() : null,
+            cleanAddr,
+            sanitizeText(d.stateName),
+            sanitizeText(d.cityName),
+            cleanPin,
+            d.isDefault,
+            existingRes.rows[0].id,
+            userId,
+          ]
+        )
+      : await query<{
+          id: number;
+          label: string;
+          recipient_name: string;
+          mobile_number: string;
+          email: string | null;
+          shipping_address: string;
+          state_name: string;
+          city_name: string;
+          pincode: string;
+          is_default: boolean;
+          updated_at: string;
+        }>(
+          `
+          INSERT INTO user_addresses (
+            user_id, label, recipient_name, mobile_number, email,
+            shipping_address, state_name, city_name, pincode, is_default
+          )
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+          RETURNING id, label, recipient_name, mobile_number, email, shipping_address,
+                    state_name, city_name, pincode, is_default, updated_at
+          `,
+          [
+            userId,
+            sanitizeText(d.label),
+            sanitizeText(d.recipientName),
+            normalizeMobile(d.mobileNumber),
+            d.email ? sanitizeText(d.email).toLowerCase() : null,
+            cleanAddr,
+            sanitizeText(d.stateName),
+            sanitizeText(d.cityName),
+            cleanPin,
+            d.isDefault,
+          ]
+        );
+
+    res.status(201).json({ address: formatAddressRow(savedRes.rows[0]) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/auth/addresses/:id/default
+authRouter.patch('/addresses/:id/default', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid address ID.' });
+      return;
+    }
+    const userId = req.authUser!.id;
+    await query('UPDATE user_addresses SET is_default = FALSE WHERE user_id = $1', [userId]);
+    const upd = await query<{ id: number }>(
+      'UPDATE user_addresses SET is_default = TRUE, updated_at = NOW() WHERE id = $1 AND user_id = $2 RETURNING id',
+      [id, userId]
+    );
+    if (!upd.rows[0]) {
+      res.status(404).json({ error: 'Address not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/auth/addresses/:id
+authRouter.delete('/addresses/:id', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid address ID.' });
+      return;
+    }
+    const del = await query<{ id: number }>(
+      'DELETE FROM user_addresses WHERE id = $1 AND user_id = $2 RETURNING id',
+      [id, req.authUser!.id]
+    );
+    if (!del.rows[0]) {
+      res.status(404).json({ error: 'Address not found.' });
+      return;
+    }
+    res.json({ success: true, id });
   } catch (err) {
     next(err);
   }

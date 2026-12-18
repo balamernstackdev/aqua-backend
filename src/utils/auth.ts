@@ -4,6 +4,7 @@ import { env } from '../config/env';
 
 export const SESSION_COOKIE_NAME = 'auro_session';
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+const REMEMBER_ME_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days
 
 export type UserRole = 'customer' | 'admin';
 
@@ -91,15 +92,17 @@ export function getSessionFromRequest(req: Request): SessionPayload | null {
   return verifySessionToken(token);
 }
 
-export function setSessionCookie(res: Response, token: string): void {
+export function setSessionCookie(res: Response, token: string, persistent = true): void {
   const isProd = env.nodeEnv === 'production';
   const cookieParts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
     isProd ? 'SameSite=None' : 'SameSite=Lax',
-    `Max-Age=${SESSION_TTL_SECONDS}`,
   ];
+  if (persistent) {
+    cookieParts.push(`Max-Age=${REMEMBER_ME_TTL_SECONDS}`);
+  }
   if (isProd) cookieParts.push('Secure');
   res.setHeader('Set-Cookie', cookieParts.join('; '));
 }

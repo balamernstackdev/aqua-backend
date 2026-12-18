@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { query } from '../db/pool';
 import { sanitizeText } from '../utils/sanitize';
+import { getOrLoadCatalogueCache } from '../utils/catalogueCache';
 
 export const productsRouter = Router();
 
@@ -137,94 +138,108 @@ productsRouter.get('/', async (req: Request, res: Response, next: NextFunction) 
     }
 
     const whereClause = conditions.join(' AND ');
+    const cacheKey = `products:list:${JSON.stringify({
+      q: rawQ,
+      category: categorySlug,
+      brand: brandSlug,
+      featured,
+      sort: sortKey,
+      page,
+      limit,
+    })}`;
 
-    const countResult = await query<{ total: string }>(
-      `
-      SELECT COUNT(*)::text AS total
-      FROM products p
-      INNER JOIN categories c ON c.id = p.category_id
-      INNER JOIN brands b ON b.id = p.brand_id
-      WHERE ${whereClause}
-      `,
-      params
-    );
-    const total = Number(countResult.rows[0]?.total || 0);
+    const payload = await getOrLoadCatalogueCache(cacheKey, async () => {
+      const listParams = [...params, limit, offset];
+      const limitIdx = params.length + 1;
+      const offsetIdx = params.length + 2;
 
-    const listParams = [...params, limit, offset];
-    const limitIdx = params.length + 1;
-    const offsetIdx = params.length + 2;
+      const [countResult, rowsResult] = await Promise.all([
+        query<{ total: string }>(
+          `
+          SELECT COUNT(*)::text AS total
+          FROM products p
+          INNER JOIN categories c ON c.id = p.category_id
+          INNER JOIN brands b ON b.id = p.brand_id
+          WHERE ${whereClause}
+          `,
+          params
+        ),
+        query<ProductListRow>(
+          `
+          SELECT
+            p.id,
+            p.name,
+            p.slug,
+            p.sku,
+            p.model_number,
+            p.short_description,
+            p.unit_price,
+            p.use_cases,
+            p.availability_status,
+            p.is_featured,
+            p.is_sample,
+            p.created_at,
+            c.id AS category_id,
+            c.name AS category_name,
+            c.slug AS category_slug,
+            b.id AS brand_id,
+            b.name AS brand_name,
+            b.slug AS brand_slug,
+            img.image_url AS primary_image_url,
+            img.alt_text AS primary_image_alt,
+            sp.specs_summary,
+            COALESCE(var.variant_count, 0)::text AS variant_count,
+            var.min_variant_price
+          FROM products p
+          INNER JOIN categories c ON c.id = p.category_id
+          INNER JOIN brands b ON b.id = p.brand_id
+          LEFT JOIN (
+            SELECT DISTINCT ON (pi.product_id) pi.product_id, pi.image_url, pi.alt_text
+            FROM product_images pi
+            ORDER BY pi.product_id, pi.is_primary DESC, pi.display_order ASC, pi.id ASC
+          ) img ON img.product_id = p.id
+          LEFT JOIN (
+            SELECT ps.product_id, STRING_AGG(ps.spec_key || ' ' || ps.spec_value, ' ') AS specs_summary
+            FROM product_specifications ps
+            GROUP BY ps.product_id
+          ) sp ON sp.product_id = p.id
+          LEFT JOIN (
+            SELECT pv.product_id, COUNT(*)::int AS variant_count, MIN(pv.unit_price)::text AS min_variant_price
+            FROM product_variants pv
+            WHERE pv.is_active = TRUE
+            GROUP BY pv.product_id
+          ) var ON var.product_id = p.id
+          WHERE ${whereClause}
+          ORDER BY ${SORT_MAP[sortKey]}
+          LIMIT $${limitIdx} OFFSET $${offsetIdx}
+          `,
+          listParams
+        ),
+      ]);
 
-    const rowsResult = await query<ProductListRow>(
-      `
-      SELECT
-        p.id,
-        p.name,
-        p.slug,
-        p.sku,
-        p.model_number,
-        p.short_description,
-        p.unit_price,
-        p.use_cases,
-        p.availability_status,
-        p.is_featured,
-        p.is_sample,
-        p.created_at,
-        c.id AS category_id,
-        c.name AS category_name,
-        c.slug AS category_slug,
-        b.id AS brand_id,
-        b.name AS brand_name,
-        b.slug AS brand_slug,
-        img.image_url AS primary_image_url,
-        img.alt_text AS primary_image_alt,
-        sp.specs_summary,
-        COALESCE(var.variant_count, 0)::text AS variant_count,
-        var.min_variant_price
-      FROM products p
-      INNER JOIN categories c ON c.id = p.category_id
-      INNER JOIN brands b ON b.id = p.brand_id
-      LEFT JOIN LATERAL (
-        SELECT pi.image_url, pi.alt_text
-        FROM product_images pi
-        WHERE pi.product_id = p.id
-        ORDER BY pi.is_primary DESC, pi.display_order ASC, pi.id ASC
-        LIMIT 1
-      ) img ON TRUE
-      LEFT JOIN LATERAL (
-        SELECT STRING_AGG(ps.spec_key || ' ' || ps.spec_value, ' ') AS specs_summary
-        FROM product_specifications ps
-        WHERE ps.product_id = p.id
-      ) sp ON TRUE
-      LEFT JOIN LATERAL (
-        SELECT COUNT(*)::int AS variant_count, MIN(pv.unit_price)::text AS min_variant_price
-        FROM product_variants pv
-        WHERE pv.product_id = p.id AND pv.is_active = TRUE
-      ) var ON TRUE
-      WHERE ${whereClause}
-      ORDER BY ${SORT_MAP[sortKey]}
-      LIMIT $${limitIdx} OFFSET $${offsetIdx}
-      `,
-      listParams
-    );
+      const total = Number(countResult.rows[0]?.total || 0);
+      const items = rowsResult.rows.map(mapProductListRow);
 
-    const items = rowsResult.rows.map(mapProductListRow);
-
-    res.json({
-      items,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-        hasMore: offset + items.length < total,
-      },
-      filters: {
-        q: rawQ || null,
-        category: categorySlug || null,
-        brand: brandSlug || null,
-        sort: sortKey,
-      },
+      return {
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.ceil(total / limit),
+          hasMore: offset + items.length < total,
+        },
+        filters: {
+          q: rawQ || null,
+          category: categorySlug || null,
+          brand: brandSlug || null,
+          sort: sortKey,
+        },
+      };
     });
+
+    res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    res.json(payload);
   } catch (err) {
     next(err);
   }
@@ -418,225 +433,243 @@ productsRouter.get('/:slug', async (req: Request, res: Response, next: NextFunct
       return;
     }
 
-    const productResult = await query<{
-      id: number;
-      name: string;
-      slug: string;
-      sku: string | null;
-      model_number: string | null;
-      short_description: string | null;
-      unit_price: string | null;
-      description: string | null;
-      use_cases: string[];
-      availability_status: string;
-      warranty_details: string | null;
-      service_details: string | null;
-      is_featured: boolean;
-      is_sample: boolean;
-      meta_title: string | null;
-      meta_description: string | null;
-      faq_items: Array<{ question: string; answer: string }> | null;
-      created_at: string;
-      updated_at: string;
-      category_id: number;
-      category_name: string;
-      category_slug: string;
-      brand_id: number;
-      brand_name: string;
-      brand_slug: string;
-    }>(
-      `
-      SELECT
-        p.id,
-        p.name,
-        p.slug,
-        p.sku,
-        p.model_number,
-        p.short_description,
-        p.unit_price,
-        p.description,
-        p.use_cases,
-        p.availability_status,
-        p.warranty_details,
-        p.service_details,
-        p.is_featured,
-        p.is_sample,
-        p.meta_title,
-        p.meta_description,
-        p.faq_items,
-        p.created_at,
-        p.updated_at,
-        c.id AS category_id,
-        c.name AS category_name,
-        c.slug AS category_slug,
-        b.id AS brand_id,
-        b.name AS brand_name,
-        b.slug AS brand_slug
-      FROM products p
-      INNER JOIN categories c ON c.id = p.category_id
-      INNER JOIN brands b ON b.id = p.brand_id
-      WHERE p.slug = $1 AND p.is_active = TRUE
-      LIMIT 1
-      `,
-      [slug]
-    );
+    const payload = await getOrLoadCatalogueCache(`products:detail:${slug}`, async () => {
+      const productResult = await query<{
+        id: number;
+        name: string;
+        slug: string;
+        sku: string | null;
+        model_number: string | null;
+        short_description: string | null;
+        unit_price: string | null;
+        description: string | null;
+        use_cases: string[];
+        availability_status: string;
+        warranty_details: string | null;
+        service_details: string | null;
+        is_featured: boolean;
+        is_sample: boolean;
+        meta_title: string | null;
+        meta_description: string | null;
+        faq_items: Array<{ question: string; answer: string }> | null;
+        geo_summary: string | null;
+        geo_regions: string | null;
+        geo_key_facts: string[] | null;
+        created_at: string;
+        updated_at: string;
+        category_id: number;
+        category_name: string;
+        category_slug: string;
+        brand_id: number;
+        brand_name: string;
+        brand_slug: string;
+      }>(
+        `
+        SELECT
+          p.id,
+          p.name,
+          p.slug,
+          p.sku,
+          p.model_number,
+          p.short_description,
+          p.unit_price,
+          p.description,
+          p.use_cases,
+          p.availability_status,
+          p.warranty_details,
+          p.service_details,
+          p.is_featured,
+          p.is_sample,
+          p.meta_title,
+          p.meta_description,
+          p.faq_items,
+          p.geo_summary,
+          p.geo_regions,
+          p.geo_key_facts,
+          p.created_at,
+          p.updated_at,
+          c.id AS category_id,
+          c.name AS category_name,
+          c.slug AS category_slug,
+          b.id AS brand_id,
+          b.name AS brand_name,
+          b.slug AS brand_slug
+        FROM products p
+        INNER JOIN categories c ON c.id = p.category_id
+        INNER JOIN brands b ON b.id = p.brand_id
+        WHERE p.slug = $1 AND p.is_active = TRUE
+        LIMIT 1
+        `,
+        [slug]
+      );
 
-    const row = productResult.rows[0];
-    if (!row) {
+      const row = productResult.rows[0];
+      if (!row) {
+        return null;
+      }
+
+      const [imagesResult, specsResult, variantsResult, relatedResult] = await Promise.all([
+        query<{ id: number; image_url: string; alt_text: string; is_primary: boolean }>(
+          `
+          SELECT id, image_url, alt_text, is_primary
+          FROM product_images
+          WHERE product_id = $1
+          ORDER BY is_primary DESC, display_order ASC, id ASC
+          `,
+          [row.id]
+        ),
+        query<{ id: number; spec_group: string; spec_key: string; spec_value: string }>(
+          `
+          SELECT id, spec_group, spec_key, spec_value
+          FROM product_specifications
+          WHERE product_id = $1
+          ORDER BY display_order ASC, id ASC
+          `,
+          [row.id]
+        ),
+        query<{
+          id: number;
+          sku: string | null;
+          variant_name: string | null;
+          attributes: Record<string, string>;
+          unit_price: string | null;
+          availability_status: string;
+          stock_quantity: number | null;
+          is_default: boolean;
+        }>(
+          `
+          SELECT id, sku, variant_name, attributes, unit_price, availability_status, stock_quantity, is_default
+          FROM product_variants
+          WHERE product_id = $1 AND is_active = TRUE
+          ORDER BY is_default DESC, display_order ASC, id ASC
+          `,
+          [row.id]
+        ),
+        query<ProductListRow>(
+          `
+          SELECT
+            p.id, p.name, p.slug, p.sku, p.model_number, p.short_description, p.unit_price,
+            p.use_cases, p.availability_status, p.is_featured, p.is_sample, p.created_at,
+            c.id AS category_id, c.name AS category_name, c.slug AS category_slug,
+            b.id AS brand_id, b.name AS brand_name, b.slug AS brand_slug,
+            img.image_url AS primary_image_url, img.alt_text AS primary_image_alt,
+            NULL::text AS specs_summary,
+            COALESCE(var.variant_count, 0)::text AS variant_count,
+            var.min_variant_price
+          FROM products p
+          INNER JOIN categories c ON c.id = p.category_id
+          INNER JOIN brands b ON b.id = p.brand_id
+          LEFT JOIN LATERAL (
+            SELECT pi.image_url, pi.alt_text
+            FROM product_images pi
+            WHERE pi.product_id = p.id
+            ORDER BY pi.is_primary DESC, pi.display_order ASC, pi.id ASC
+            LIMIT 1
+          ) img ON TRUE
+          LEFT JOIN LATERAL (
+            SELECT COUNT(*)::int AS variant_count, MIN(pv.unit_price)::text AS min_variant_price
+            FROM product_variants pv
+            WHERE pv.product_id = p.id AND pv.is_active = TRUE
+          ) var ON TRUE
+          WHERE p.category_id = $1 AND p.id <> $2 AND p.is_active = TRUE
+          ORDER BY p.is_featured DESC, p.name ASC
+          LIMIT 4
+          `,
+          [row.category_id, row.id]
+        ),
+      ]);
+
+      return {
+        id: row.id,
+        name: row.name,
+        slug: row.slug,
+        sku: row.sku,
+        modelNumber: row.model_number,
+        shortDescription: row.short_description,
+        unitPrice: row.unit_price != null ? Number(row.unit_price) : null,
+        description: row.description,
+        useCases: row.use_cases || [],
+        availabilityStatus: row.availability_status,
+        warrantyDetails: row.warranty_details,
+        serviceDetails: row.service_details,
+        isFeatured: row.is_featured,
+        isSample: row.is_sample,
+        metaTitle: row.meta_title,
+        metaDescription: row.meta_description,
+        faqItems: Array.isArray(row.faq_items) ? row.faq_items : [],
+        geoSummary: row.geo_summary,
+        geoRegions: row.geo_regions,
+        geoKeyFacts: Array.isArray(row.geo_key_facts) ? row.geo_key_facts : [],
+        updatedAt: row.updated_at,
+        category: {
+          id: row.category_id,
+          name: row.category_name,
+          slug: row.category_slug,
+        },
+        brand: {
+          id: row.brand_id,
+          name: row.brand_name,
+          slug: row.brand_slug,
+        },
+        images: imagesResult.rows.map((img) => ({
+          id: img.id,
+          url: img.image_url,
+          alt: img.alt_text,
+          isPrimary: img.is_primary,
+        })),
+        specifications: specsResult.rows.map((spec) => ({
+          id: spec.id,
+          group: spec.spec_group,
+          key: spec.spec_key,
+          value: spec.spec_value,
+        })),
+        variants: variantsResult.rows.map((v) => ({
+          id: v.id,
+          sku: v.sku || '',
+          variantName: v.variant_name || undefined,
+          price: v.unit_price != null ? Number(v.unit_price) : (row.unit_price != null ? Number(row.unit_price) : 0),
+          unitPrice: v.unit_price != null ? Number(v.unit_price) : null,
+          attributes: v.attributes || {},
+          availabilityStatus: v.availability_status,
+          stockQuantity: v.stock_quantity,
+          isDefault: v.is_default,
+        })),
+        relatedProducts: relatedResult.rows.map((rel) => ({
+          id: rel.id,
+          name: rel.name,
+          slug: rel.slug,
+          sku: rel.sku,
+          modelNumber: rel.model_number,
+          shortDescription: rel.short_description,
+          unitPrice: rel.unit_price != null ? Number(rel.unit_price) : null,
+          useCases: rel.use_cases || [],
+          availabilityStatus: rel.availability_status,
+          isFeatured: rel.is_featured,
+          isSample: rel.is_sample,
+          category: {
+            id: rel.category_id,
+            name: rel.category_name,
+            slug: rel.category_slug,
+          },
+          brand: {
+            id: rel.brand_id,
+            name: rel.brand_name,
+            slug: rel.brand_slug,
+          },
+          primaryImage: rel.primary_image_url
+            ? { url: rel.primary_image_url, alt: rel.primary_image_alt || rel.name }
+            : null,
+        })),
+      };
+    });
+
+    if (!payload) {
       res.status(404).json({ error: 'Product not found.' });
       return;
     }
 
-    const [imagesResult, specsResult, variantsResult, relatedResult] = await Promise.all([
-      query<{ id: number; image_url: string; alt_text: string; is_primary: boolean }>(
-        `
-        SELECT id, image_url, alt_text, is_primary
-        FROM product_images
-        WHERE product_id = $1
-        ORDER BY is_primary DESC, display_order ASC, id ASC
-        `,
-        [row.id]
-      ),
-      query<{ id: number; spec_group: string; spec_key: string; spec_value: string }>(
-        `
-        SELECT id, spec_group, spec_key, spec_value
-        FROM product_specifications
-        WHERE product_id = $1
-        ORDER BY display_order ASC, id ASC
-        `,
-        [row.id]
-      ),
-      query<{
-        id: number;
-        sku: string | null;
-        variant_name: string | null;
-        attributes: Record<string, string>;
-        unit_price: string | null;
-        availability_status: string;
-        stock_quantity: number | null;
-        is_default: boolean;
-      }>(
-        `
-        SELECT id, sku, variant_name, attributes, unit_price, availability_status, stock_quantity, is_default
-        FROM product_variants
-        WHERE product_id = $1 AND is_active = TRUE
-        ORDER BY is_default DESC, display_order ASC, id ASC
-        `,
-        [row.id]
-      ),
-      query<ProductListRow>(
-        `
-        SELECT
-          p.id, p.name, p.slug, p.sku, p.model_number, p.short_description, p.unit_price,
-          p.use_cases, p.availability_status, p.is_featured, p.is_sample, p.created_at,
-          c.id AS category_id, c.name AS category_name, c.slug AS category_slug,
-          b.id AS brand_id, b.name AS brand_name, b.slug AS brand_slug,
-          img.image_url AS primary_image_url, img.alt_text AS primary_image_alt,
-          NULL::text AS specs_summary,
-          COALESCE(var.variant_count, 0)::text AS variant_count,
-          var.min_variant_price
-        FROM products p
-        INNER JOIN categories c ON c.id = p.category_id
-        INNER JOIN brands b ON b.id = p.brand_id
-        LEFT JOIN LATERAL (
-          SELECT pi.image_url, pi.alt_text
-          FROM product_images pi
-          WHERE pi.product_id = p.id
-          ORDER BY pi.is_primary DESC, pi.display_order ASC, pi.id ASC
-          LIMIT 1
-        ) img ON TRUE
-        LEFT JOIN LATERAL (
-          SELECT COUNT(*)::int AS variant_count, MIN(pv.unit_price)::text AS min_variant_price
-          FROM product_variants pv
-          WHERE pv.product_id = p.id AND pv.is_active = TRUE
-        ) var ON TRUE
-        WHERE p.category_id = $1 AND p.id <> $2 AND p.is_active = TRUE
-        ORDER BY p.is_featured DESC, p.name ASC
-        LIMIT 4
-        `,
-        [row.category_id, row.id]
-      ),
-    ]);
-
-    res.json({
-      id: row.id,
-      name: row.name,
-      slug: row.slug,
-      sku: row.sku,
-      modelNumber: row.model_number,
-      shortDescription: row.short_description,
-      unitPrice: row.unit_price != null ? Number(row.unit_price) : null,
-      description: row.description,
-      useCases: row.use_cases || [],
-      availabilityStatus: row.availability_status,
-      warrantyDetails: row.warranty_details,
-      serviceDetails: row.service_details,
-      isFeatured: row.is_featured,
-      isSample: row.is_sample,
-      metaTitle: row.meta_title,
-      metaDescription: row.meta_description,
-      faqItems: Array.isArray(row.faq_items) ? row.faq_items : [],
-      updatedAt: row.updated_at,
-      category: {
-        id: row.category_id,
-        name: row.category_name,
-        slug: row.category_slug,
-      },
-      brand: {
-        id: row.brand_id,
-        name: row.brand_name,
-        slug: row.brand_slug,
-      },
-      images: imagesResult.rows.map((img) => ({
-        id: img.id,
-        url: img.image_url,
-        alt: img.alt_text,
-        isPrimary: img.is_primary,
-      })),
-      specifications: specsResult.rows.map((spec) => ({
-        id: spec.id,
-        group: spec.spec_group,
-        key: spec.spec_key,
-        value: spec.spec_value,
-      })),
-      variants: variantsResult.rows.map((v) => ({
-        id: v.id,
-        sku: v.sku || '',
-        variantName: v.variant_name || undefined,
-        price: v.unit_price != null ? Number(v.unit_price) : (row.unit_price != null ? Number(row.unit_price) : 0),
-        unitPrice: v.unit_price != null ? Number(v.unit_price) : null,
-        attributes: v.attributes || {},
-        availabilityStatus: v.availability_status,
-        stockQuantity: v.stock_quantity,
-        isDefault: v.is_default,
-      })),
-      relatedProducts: relatedResult.rows.map((rel) => ({
-        id: rel.id,
-        name: rel.name,
-        slug: rel.slug,
-        sku: rel.sku,
-        modelNumber: rel.model_number,
-        shortDescription: rel.short_description,
-        unitPrice: rel.unit_price != null ? Number(rel.unit_price) : null,
-        useCases: rel.use_cases || [],
-        availabilityStatus: rel.availability_status,
-        isFeatured: rel.is_featured,
-        isSample: rel.is_sample,
-        category: {
-          id: rel.category_id,
-          name: rel.category_name,
-          slug: rel.category_slug,
-        },
-        brand: {
-          id: rel.brand_id,
-          name: rel.brand_name,
-          slug: rel.brand_slug,
-        },
-        primaryImage: rel.primary_image_url
-          ? { url: rel.primary_image_url, alt: rel.primary_image_alt || rel.name }
-          : null,
-      })),
-    });
+    res.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    res.json(payload);
   } catch (err) {
     next(err);
   }

@@ -10,7 +10,7 @@ import { enquiriesRouter } from './routes/enquiries';
 import { authRouter } from './routes/auth';
 import { ordersRouter } from './routes/orders';
 import { b2bRouter } from './routes/b2b';
-import { sitemapRouter } from './routes/sitemap';
+import { sitemapRouter, llmsRouter } from './routes/sitemap';
 import { adminRouter } from './routes/admin';
 
 export function createApp() {
@@ -60,6 +60,7 @@ export function createApp() {
   // app.use('/api/b2b-requests', b2bRouter);
   app.use('/api/admin', adminRouter);
   app.use('/sitemap.xml', sitemapRouter);
+  app.use('/', llmsRouter);
 
   app.use((_req, res) => {
     res.status(404).json({ error: 'API route not found.' });

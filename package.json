@@ -5,7 +5,7 @@
   "description": "Express REST API and PostgreSQL tooling for Auro Water product catalogue and enquiries",
   "main": "dist/index.js",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "nodemon --watch src --ext ts,json --exec tsx src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
     "db:migrate": "tsx src/scripts/migrate.ts",
@@ -25,6 +25,7 @@
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
+    "nodemon": "^3.1.14",
     "pg": "^8.13.3",
     "typescript": "^5.9.3",
     "zod": "^3.24.2"

@@ -28,10 +28,10 @@ export interface CsvProductRow {
 }
 
 const BRAND_LOGO_MAP: Record<string, string> = {
-  misty: '/images/brands/misty.jpg',
-  chrome: '/images/brands/chrome.jpg',
-  merlin: '/images/brands/merlin.jpg',
-  wave: '/images/brands/wave.jpg',
+  misty: '/images/brands/misty.webp',
+  chrome: '/images/brands/chrome.webp',
+  merlin: '/images/brands/merlin.webp',
+  wave: '/images/brands/wave.webp',
 };
 
 const CATEGORY_METADATA: Record<
@@ -42,7 +42,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Wall-mounted, under-sink, and high-output residential reverse osmosis units.',
     description:
       'Browse domestic RO systems ranging from compact 12 LPH kitchen models to 80 LPH light-commercial drinking water units.',
-    imageUrl: '/images/cat-domestic.jpg',
+    imageUrl: '/images/cat-domestic.webp',
     imageAlt: 'Domestic RO water purification system',
     displayOrder: 1,
   },
@@ -50,7 +50,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Electric UV/UF purifiers and non-electric gravity purifiers for homes.',
     description:
       'Explore electric UV, UF, and non-electric gravity water purifiers suited for low-TDS municipal water and countertop installations.',
-    imageUrl: '/images/cat-domestic.jpg',
+    imageUrl: '/images/cat-domestic.webp',
     imageAlt: 'Domestic electric and gravity water purifiers',
     displayOrder: 2,
   },
@@ -58,7 +58,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Spun cartridges, inline filters, RO membranes, pumps, SMPS, and housings.',
     description:
       'Replacement domestic filtration consumables and electrical spares including 10-inch sediment cartridges, carbon blocks, membranes, booster pumps, solenoid valves, and pre-filter housings.',
-    imageUrl: '/images/cat-spares.jpg',
+    imageUrl: '/images/cat-spares.webp',
     imageAlt: 'Domestic water purifier filters and spare parts',
     displayOrder: 3,
   },
@@ -66,7 +66,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Skid-mounted RO water plants from 100 LPH to 8000 LPH for institutions and industry.',
     description:
       'Commercial and industrial reverse osmosis water treatment plants engineered for offices, schools, hotels, hospitals, and manufacturing facilities.',
-    imageUrl: '/images/cat-industrial.jpg',
+    imageUrl: '/images/cat-industrial.webp',
     imageAlt: 'Commercial and industrial reverse osmosis water plant',
     displayOrder: 4,
   },
@@ -74,15 +74,15 @@ const CATEGORY_METADATA: Record<
     shortDescription: '4040/8040 membranes, FRP vessels, high-pressure pumps, dosing kits, and panels.',
     description:
       'Industrial RO plant components including 4040 and 8040 membrane elements, FRP housings, vertical multistage pumps, dosing pumps, control panels, and flow instrumentation.',
-    imageUrl: '/images/cat-spares.jpg',
-    imageAlt: 'Industrial RO membranes, vessels, and spare components',
+    imageUrl: '/images/cat-industrial-spares.jpg',
+    imageAlt: 'Industrial RO membranes, FRP pressure vessel, and high-pressure pump',
     displayOrder: 5,
   },
   'water-dispensers': {
     shortDescription: 'Floor-standing, tabletop, bottleless dispensers, and stainless-steel water coolers.',
     description:
       'Hot, normal, and cold drinking water dispensers alongside stainless-steel commercial storage coolers for workplaces, schools, and clinics.',
-    imageUrl: '/images/cat-dispensers.jpg',
+    imageUrl: '/images/cat-dispensers.webp',
     imageAlt: 'Drinking water dispensers and commercial water coolers',
     displayOrder: 6,
   },
@@ -90,7 +90,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Whole-house softeners, iron removal filters, sand/carbon vessels, and DM plants.',
     description:
       'Water treatment vessels and softening systems designed for hard borewell water, iron reduction, turbidity pre-treatment, and industrial demineralization.',
-    imageUrl: '/images/cat-industrial.jpg',
+    imageUrl: '/images/cat-industrial.webp',
     imageAlt: 'Water softeners and pressure vessel treatment plants',
     displayOrder: 7,
   },
@@ -98,7 +98,7 @@ const CATEGORY_METADATA: Record<
     shortDescription: 'Domestic, whole-house, commercial, and industrial hollow-fiber UF skids.',
     description:
       'Ultrafiltration (UF) systems for point-of-use kitchens, whole-house sediment and microbial barrier filtration, and industrial RO pre-treatment.',
-    imageUrl: '/images/cat-industrial.jpg',
+    imageUrl: '/images/cat-industrial.webp',
     imageAlt: 'Hollow-fiber ultrafiltration water systems',
     displayOrder: 8,
   },
@@ -203,7 +203,7 @@ export async function importCatalogueCsv(
           catMeta?.shortDescription || `Browse ${categoryName} listed in the Auro Water catalogue.`,
         description:
           catMeta?.description || `Explore ${categoryName} available for enquiry through Auro Water.`,
-        imageUrl: catMeta?.imageUrl || '/images/cat-domestic.jpg',
+        imageUrl: catMeta?.imageUrl || '/images/cat-domestic.webp',
         imageAlt: catMeta?.imageAlt || categoryName,
         displayOrder: catMeta?.displayOrder || 99,
         isSample,
@@ -232,7 +232,7 @@ export async function importCatalogueCsv(
       .map((u) => sanitizeText(u))
       .filter(Boolean);
 
-    const imageUrls = (row.image_url || '/images/cat-domestic.jpg')
+    const imageUrls = (row.image_url || '/images/cat-domestic.webp')
       .split('|')
       .map((u) => sanitizeText(u))
       .filter(Boolean);

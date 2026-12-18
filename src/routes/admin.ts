@@ -4,9 +4,20 @@ import { z } from 'zod';
 import { getPool, query } from '../db/pool';
 import { requireAdmin } from '../middleware/auth';
 import { sanitizeMultiline, sanitizeText, slugify } from '../utils/sanitize';
+import { invalidateCatalogueCache } from '../utils/catalogueCache';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
+adminRouter.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    res.on('finish', () => {
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        invalidateCatalogueCache();
+      }
+    });
+  }
+  next();
+});
 
 const AVAILABILITY_VALUES = ['in_stock', 'made_to_order', 'enquire', 'out_of_stock'] as const;
 
@@ -59,6 +70,9 @@ const productUpsertSchema = z.object({
   metaTitle: z.string().trim().max(200).nullable().optional().default(null),
   metaDescription: z.string().trim().max(320).nullable().optional().default(null),
   faqItems: z.array(faqInputSchema).optional().default([]),
+  geoSummary: z.string().trim().max(1000).nullable().optional().default(null),
+  geoRegions: z.string().trim().max(240).nullable().optional().default(null),
+  geoKeyFacts: z.array(z.string().trim().min(1).max(300)).max(15).optional().default([]),
   images: z.array(imageInputSchema).optional(),
   specifications: z.array(specInputSchema).optional(),
   variants: z.array(variantInputSchema).optional(),
@@ -246,10 +260,19 @@ async function replaceProductVariants(
   }
 }
 
-// GET /api/admin/overview
-adminRouter.get('/overview', async (_req: Request, res: Response, next: NextFunction) => {
+// GET /api/admin/overview?days=30
+adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const [countsRes, recentOrdersRes, recentEnquiriesRes] = await Promise.all([
+    const rawDays = Number(req.query.days);
+    const days = rawDays === 7 || rawDays === 90 ? rawDays : 30;
+
+    const [
+      countsRes,
+      recentOrdersRes,
+      recentEnquiriesRes,
+      recentProductsRes,
+      activitySeriesRes,
+    ] = await Promise.all([
       query<{
         total_products: string;
         active_products: string;
@@ -263,6 +286,8 @@ adminRouter.get('/overview', async (_req: Request, res: Response, next: NextFunc
         total_b2b: string;
         total_customers: string;
         total_admins: string;
+        seo_configured_products: string;
+        sample_products_count: string;
       }>(`
         SELECT
           (SELECT COUNT(*) FROM products)::text AS total_products,
@@ -276,7 +301,17 @@ adminRouter.get('/overview', async (_req: Request, res: Response, next: NextFunc
           (SELECT COUNT(*) FROM enquiries WHERE status = 'new')::text AS new_enquiries,
           (SELECT COUNT(*) FROM b2b_service_requests)::text AS total_b2b,
           (SELECT COUNT(*) FROM users WHERE role = 'customer')::text AS total_customers,
-          (SELECT COUNT(*) FROM users WHERE role = 'admin')::text AS total_admins
+          (SELECT COUNT(*) FROM users WHERE role = 'admin')::text AS total_admins,
+          (
+            SELECT COUNT(*) FROM products
+            WHERE COALESCE(NULLIF(TRIM(meta_title), ''), NULL) IS NOT NULL
+               OR COALESCE(NULLIF(TRIM(meta_description), ''), NULL) IS NOT NULL
+               OR COALESCE(NULLIF(TRIM(geo_summary), ''), NULL) IS NOT NULL
+               OR COALESCE(NULLIF(TRIM(geo_regions), ''), NULL) IS NOT NULL
+               OR jsonb_array_length(COALESCE(faq_items, '[]'::jsonb)) > 0
+               OR jsonb_array_length(COALESCE(geo_key_facts, '[]'::jsonb)) > 0
+          )::text AS seo_configured_products,
+          (SELECT COUNT(*) FROM products WHERE is_sample = TRUE)::text AS sample_products_count
       `),
       query<{
         id: number;
@@ -306,10 +341,85 @@ adminRouter.get('/overview', async (_req: Request, res: Response, next: NextFunc
         ORDER BY created_at DESC
         LIMIT 5
       `),
+      query<{
+        id: number;
+        name: string;
+        slug: string;
+        is_active: boolean;
+        is_sample: boolean;
+        availability_status: string;
+        updated_at: string;
+        category_name: string;
+        brand_name: string;
+        primary_image_url: string | null;
+        primary_image_alt: string | null;
+      }>(`
+        SELECT
+          p.id,
+          p.name,
+          p.slug,
+          p.is_active,
+          p.is_sample,
+          p.availability_status,
+          p.updated_at,
+          c.name AS category_name,
+          b.name AS brand_name,
+          img.image_url AS primary_image_url,
+          img.alt_text AS primary_image_alt
+        FROM products p
+        INNER JOIN categories c ON c.id = p.category_id
+        INNER JOIN brands b ON b.id = p.brand_id
+        LEFT JOIN LATERAL (
+          SELECT pi.image_url, pi.alt_text
+          FROM product_images pi
+          WHERE pi.product_id = p.id
+          ORDER BY pi.is_primary DESC, pi.display_order ASC, pi.id ASC
+          LIMIT 1
+        ) img ON TRUE
+        ORDER BY p.updated_at DESC, p.id DESC
+        LIMIT 5
+      `),
+      query<{
+        day: string;
+        enquiries_count: string;
+        orders_count: string;
+      }>(
+        `
+        WITH day_series AS (
+          SELECT generate_series(
+            CURRENT_DATE - ($1::int - 1) * INTERVAL '1 day',
+            CURRENT_DATE,
+            INTERVAL '1 day'
+          )::date AS day
+        ),
+        daily_enquiries AS (
+          SELECT DATE(created_at) AS day, COUNT(*)::int AS cnt
+          FROM enquiries
+          WHERE created_at >= CURRENT_DATE - ($1::int - 1) * INTERVAL '1 day'
+          GROUP BY DATE(created_at)
+        ),
+        daily_orders AS (
+          SELECT DATE(created_at) AS day, COUNT(*)::int AS cnt
+          FROM orders
+          WHERE created_at >= CURRENT_DATE - ($1::int - 1) * INTERVAL '1 day'
+          GROUP BY DATE(created_at)
+        )
+        SELECT
+          TO_CHAR(ds.day, 'YYYY-MM-DD') AS day,
+          COALESCE(de.cnt, 0)::text AS enquiries_count,
+          COALESCE(do_tbl.cnt, 0)::text AS orders_count
+        FROM day_series ds
+        LEFT JOIN daily_enquiries de ON de.day = ds.day
+        LEFT JOIN daily_orders do_tbl ON do_tbl.day = ds.day
+        ORDER BY ds.day ASC
+        `,
+        [days]
+      ),
     ]);
 
     const c = countsRes.rows[0];
     res.json({
+      days,
       stats: {
         totalProducts: Number(c.total_products),
         activeProducts: Number(c.active_products),
@@ -323,7 +433,14 @@ adminRouter.get('/overview', async (_req: Request, res: Response, next: NextFunc
         totalB2b: Number(c.total_b2b),
         totalCustomers: Number(c.total_customers),
         totalAdmins: Number(c.total_admins),
+        seoConfiguredProducts: Number(c.seo_configured_products),
+        sampleProductsCount: Number(c.sample_products_count),
       },
+      activitySeries: activitySeriesRes.rows.map((row) => ({
+        date: row.day,
+        enquiries: Number(row.enquiries_count),
+        orders: Number(row.orders_count),
+      })),
       recentOrders: recentOrdersRes.rows.map((o) => ({
         id: o.id,
         orderNumber: o.order_number,
@@ -341,6 +458,19 @@ adminRouter.get('/overview', async (_req: Request, res: Response, next: NextFunc
         productName: e.product_name_snapshot,
         status: e.status,
         createdAt: e.created_at,
+      })),
+      recentProducts: recentProductsRes.rows.map((p) => ({
+        id: p.id,
+        name: p.name,
+        slug: p.slug,
+        categoryName: p.category_name,
+        brandName: p.brand_name,
+        imageUrl: p.primary_image_url,
+        imageAlt: p.primary_image_alt || p.name,
+        isActive: p.is_active,
+        isSample: p.is_sample,
+        availabilityStatus: p.availability_status,
+        updatedAt: p.updated_at,
       })),
     });
   } catch (err) {
@@ -500,6 +630,9 @@ adminRouter.get('/products/:id', async (req: Request, res: Response, next: NextF
       meta_title: string | null;
       meta_description: string | null;
       faq_items: Array<{ question: string; answer: string }> | null;
+      geo_summary: string | null;
+      geo_regions: string | null;
+      geo_key_facts: string[] | null;
       created_at: string;
       updated_at: string;
     }>('SELECT * FROM products WHERE id = $1 LIMIT 1', [id]);
@@ -558,6 +691,9 @@ adminRouter.get('/products/:id', async (req: Request, res: Response, next: NextF
         metaTitle: p.meta_title,
         metaDescription: p.meta_description,
         faqItems: Array.isArray(p.faq_items) ? p.faq_items : [],
+        geoSummary: p.geo_summary,
+        geoRegions: p.geo_regions,
+        geoKeyFacts: Array.isArray(p.geo_key_facts) ? p.geo_key_facts : [],
         createdAt: p.created_at,
         updatedAt: p.updated_at,
         images: imagesRes.rows.map((img) => ({
@@ -623,9 +759,10 @@ adminRouter.post('/products', async (req: Request, res: Response, next: NextFunc
         short_description, description, use_cases, availability_status,
         unit_price, warranty_details, service_details,
         is_featured, is_active, is_sample,
-        meta_title, meta_description, faq_items
+        meta_title, meta_description, faq_items,
+        geo_summary, geo_regions, geo_key_facts
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, FALSE, $16, $17, $18::jsonb)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, FALSE, $16, $17, $18::jsonb, $19, $20, $21::jsonb)
       RETURNING id, slug
       `,
       [
@@ -652,6 +789,9 @@ adminRouter.post('/products', async (req: Request, res: Response, next: NextFunc
             answer: sanitizeMultiline(f.answer),
           }))
         ),
+        d.geoSummary ? sanitizeMultiline(d.geoSummary) : null,
+        d.geoRegions ? sanitizeText(d.geoRegions) : null,
+        JSON.stringify((d.geoKeyFacts || []).map((fact) => sanitizeText(fact)).filter(Boolean)),
       ]
     );
 
@@ -786,8 +926,11 @@ adminRouter.patch('/products/:id', async (req: Request, res: Response, next: Nex
         meta_title = $16,
         meta_description = $17,
         faq_items = $18::jsonb,
+        geo_summary = $19,
+        geo_regions = $20,
+        geo_key_facts = $21::jsonb,
         updated_at = NOW()
-      WHERE id = $19
+      WHERE id = $22
       RETURNING id, slug
       `,
       [
@@ -814,6 +957,9 @@ adminRouter.patch('/products/:id', async (req: Request, res: Response, next: Nex
             answer: sanitizeMultiline(f.answer),
           }))
         ),
+        d.geoSummary ? sanitizeMultiline(d.geoSummary) : null,
+        d.geoRegions ? sanitizeText(d.geoRegions) : null,
+        JSON.stringify((d.geoKeyFacts || []).map((fact) => sanitizeText(fact)).filter(Boolean)),
         id,
       ]
     );
@@ -1436,6 +1582,9 @@ adminRouter.get('/orders', async (req: Request, res: Response, next: NextFunctio
       subtotal_amount: string | null;
       currency: string;
       notes: string | null;
+      razorpay_order_id: string | null;
+      razorpay_payment_id: string | null;
+      paid_at: string | null;
       created_at: string;
       item_count: string;
     }>(
@@ -1508,6 +1657,9 @@ adminRouter.get('/orders/:id', async (req: Request, res: Response, next: NextFun
       subtotal_amount: string | null;
       currency: string;
       notes: string | null;
+      razorpay_order_id: string | null;
+      razorpay_payment_id: string | null;
+      paid_at: string | null;
       created_at: string;
     }>('SELECT * FROM orders WHERE id = $1 LIMIT 1', [id]);
 
@@ -1523,12 +1675,37 @@ adminRouter.get('/orders/:id', async (req: Request, res: Response, next: NextFun
       variant_id: number | null;
       variant_label: string | null;
       product_slug: string;
+      resolved_slug: string;
       product_name: string;
       sku: string | null;
       quantity: number;
       unit_price: string | null;
       line_total: string | null;
-    }>('SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC', [id]);
+      product_image_url: string | null;
+      product_image_alt: string | null;
+    }>(
+      `
+      SELECT
+        oi.*,
+        COALESCE(p.slug, oi.product_slug) AS resolved_slug,
+        pi.image_url AS product_image_url,
+        pi.alt_text AS product_image_alt
+      FROM order_items oi
+      LEFT JOIN products p
+        ON (oi.product_id IS NOT NULL AND p.id = oi.product_id)
+        OR (oi.product_id IS NULL AND p.slug = oi.product_slug)
+      LEFT JOIN LATERAL (
+        SELECT image_url, alt_text
+        FROM product_images
+        WHERE product_id = p.id
+        ORDER BY is_primary DESC, display_order ASC, id ASC
+        LIMIT 1
+      ) pi ON true
+      WHERE oi.order_id = $1
+      ORDER BY oi.id ASC
+      `,
+      [id]
+    );
 
     res.json({
       order: {
@@ -1548,14 +1725,19 @@ adminRouter.get('/orders/:id', async (req: Request, res: Response, next: NextFun
         subtotalAmount: o.subtotal_amount != null ? Number(o.subtotal_amount) : null,
         currency: o.currency,
         notes: o.notes,
+        razorpayOrderId: o.razorpay_order_id,
+        razorpayPaymentId: o.razorpay_payment_id,
+        paidAt: o.paid_at,
         createdAt: o.created_at,
         items: itemsRes.rows.map((it) => ({
           id: it.id,
           productId: it.product_id,
           variantId: it.variant_id,
           variantLabel: it.variant_label,
-          productSlug: it.product_slug,
+          productSlug: it.resolved_slug,
           productName: it.product_name,
+          productImageUrl: it.product_image_url,
+          productImageAlt: it.product_image_alt || it.product_name,
           sku: it.sku,
           quantity: it.quantity,
           unitPrice: it.unit_price != null ? Number(it.unit_price) : null,
@@ -1570,7 +1752,7 @@ adminRouter.get('/orders/:id', async (req: Request, res: Response, next: NextFun
 
 const orderPatchSchema = z.object({
   orderStatus: z.enum(['placed', 'confirmed', 'dispatched', 'delivered', 'cancelled']).optional(),
-  paymentStatus: z.enum(['pending', 'cod_due', 'paid', 'cancelled']).optional(),
+  paymentStatus: z.enum(['pending', 'cod_due', 'paid', 'failed', 'cancelled']).optional(),
   notes: z.string().trim().max(1000).nullable().optional(),
 });
 

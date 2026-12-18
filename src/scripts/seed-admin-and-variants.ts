@@ -19,8 +19,8 @@ async function main() {
   const pool = getDirectPool();
   const client = await pool.connect();
 
-  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@aurowater.in').trim().toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD || 'AuroAdmin@2026';
+  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@gmail.com').trim().toLowerCase();
+  const adminPassword = process.env.ADMIN_PASSWORD || 'admin@123';
   const adminName = process.env.ADMIN_NAME || 'Auro Water Admin';
 
   const customerEmail = (process.env.SEED_CUSTOMER_EMAIL || 'customer@aurowater.in').trim().toLowerCase();
@@ -29,7 +29,7 @@ async function main() {
   try {
     await client.query('BEGIN');
 
-    // 1. Ensure Admin user exists
+    // 1. Ensure Admin user exists with updated role & password
     const existingAdmin = await client.query<{ id: number }>(
       'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1',
       [adminEmail]
@@ -46,10 +46,10 @@ async function main() {
       console.log(`[seed-admin] Created admin account: ${adminEmail}`);
     } else {
       await client.query(
-        "UPDATE users SET role = 'admin', is_active = TRUE, updated_at = NOW() WHERE id = $1",
-        [existingAdmin.rows[0].id]
+        "UPDATE users SET password_hash = $1, role = 'admin', is_active = TRUE, updated_at = NOW() WHERE id = $2",
+        [hashPassword(adminPassword), existingAdmin.rows[0].id]
       );
-      console.log(`[seed-admin] Verified existing admin account: ${adminEmail}`);
+      console.log(`[seed-admin] Updated existing admin account: ${adminEmail}`);
     }
 
     // 2. Ensure sample Customer user exists
@@ -68,6 +68,13 @@ async function main() {
       );
       console.log(`[seed-admin] Created sample customer account: ${customerEmail}`);
     }
+
+    // Commit admin & sample customer accounts immediately so logins work without waiting for variant sync
+    await client.query('COMMIT');
+    if (process.argv.includes('--users-only')) {
+      return;
+    }
+    await client.query('BEGIN');
 
     // 3. Sync variants from frontend/src/data/sampleCatalogue.json
     const jsonPath = path.resolve(__dirname, '../../../frontend/src/data/sampleCatalogue.json');

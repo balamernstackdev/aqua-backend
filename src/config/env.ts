@@ -23,4 +23,6 @@ export const env = {
     'http://localhost:5172,http://localhost:3000,https://aqua-one-sigma.vercel.app',
   sessionSecret:
     process.env.SESSION_SECRET || 'auro-water-dev-session-secret-change-in-production',
+  razorpayKeyId: (process.env.RAZORPAY_KEY_ID || '').trim(),
+  razorpayKeySecret: (process.env.RAZORPAY_KEY_SECRET || '').trim(),
 };

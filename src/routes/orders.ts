@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 import { Router, Request, Response, NextFunction } from 'express';
 import rateLimit from 'express-rate-limit';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
+import { env } from '../config/env';
 import { getPool } from '../db/pool';
 import { getSessionFromRequest } from '../utils/auth';
 import { normalizeMobile, sanitizeMultiline, sanitizeText } from '../utils/sanitize';
@@ -26,9 +28,15 @@ const orderItemSchema = z.object({
   quantity: z.number().int().min(1).max(500),
 });
 
-const createOrderSchema = z.object({
+const baseCheckoutSchema = z.object({
   customerName: z.string().trim().min(2, 'Please enter recipient name.').max(120),
-  customerEmail: z.string().trim().email('Please enter a valid email address.').max(180).optional().or(z.literal('')),
+  customerEmail: z
+    .string()
+    .trim()
+    .email('Please enter a valid email address.')
+    .max(180)
+    .optional()
+    .or(z.literal('')),
   mobileNumber: z
     .string()
     .trim()
@@ -40,13 +48,45 @@ const createOrderSchema = z.object({
     }, 'Mobile number must have 7 to 15 digits.'),
   shippingAddress: z.string().trim().min(6, 'Please enter your complete delivery address.').max(500),
   cityArea: z.string().trim().min(2, 'Please enter your city or area.').max(140),
+  stateName: z.string().trim().max(120).optional().default(''),
+  cityName: z.string().trim().max(120).optional().default(''),
+  saveAddress: z.boolean().optional().default(true),
+  addressLabel: z.string().trim().max(60).optional().default('Home'),
   pincode: z.string().trim().min(4, 'Please enter a valid PIN / postal code.').max(20),
   companyName: z.string().trim().max(160).optional().default(''),
   gstNumber: z.string().trim().max(30).optional().default(''),
-  paymentMethod: z.enum(['cod', 'b2b_invoice']),
   notes: z.string().trim().max(1000).optional().default(''),
   items: z.array(orderItemSchema).min(1, 'Your cart is empty. Add at least one product before checkout.'),
 });
+
+const createOrderSchema = baseCheckoutSchema.extend({
+  paymentMethod: z.enum(['cod', 'b2b_invoice']),
+});
+
+const verifyRazorpaySchema = z.object({
+  orderNumber: z.string().trim().min(1).max(40),
+  razorpay_order_id: z.string().trim().min(1).max(100),
+  razorpay_payment_id: z.string().trim().min(1).max(100),
+  razorpay_signature: z.string().trim().min(1).max(255),
+});
+
+const failureRazorpaySchema = z.object({
+  orderNumber: z.string().trim().min(1).max(40),
+  razorpay_order_id: z.string().trim().min(1).max(100),
+  reason: z.string().trim().max(500).optional().default(''),
+});
+
+interface ResolvedOrderItem {
+  productId: number | null;
+  variantId: number | null;
+  variantLabel: string | null;
+  productSlug: string;
+  productName: string;
+  sku: string | null;
+  quantity: number;
+  unitPrice: number | null;
+  lineTotal: number | null;
+}
 
 function generateOrderNumber(): string {
   const now = new Date();
@@ -55,7 +95,284 @@ function generateOrderNumber(): string {
   return `AW-${ymd}-${rand}`;
 }
 
-// POST /api/orders
+function isRazorpayConfigured(): boolean {
+  return Boolean(env.razorpayKeyId && env.razorpayKeySecret);
+}
+
+function createOrderConfirmationToken(orderNumber: string, orderId: number): string {
+  return crypto
+    .createHmac('sha256', env.sessionSecret)
+    .update(`order_confirm:${orderId}:${orderNumber}`)
+    .digest('base64url');
+}
+
+function verifyOrderConfirmationToken(
+  orderNumber: string,
+  orderId: number,
+  token: string
+): boolean {
+  if (!token) return false;
+  const expected = createOrderConfirmationToken(orderNumber, orderId);
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(token.trim(), 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+function verifyRazorpaySignature(
+  razorpayOrderId: string,
+  razorpayPaymentId: string,
+  signature: string
+): boolean {
+  const expected = crypto
+    .createHmac('sha256', env.razorpayKeySecret)
+    .update(`${razorpayOrderId}|${razorpayPaymentId}`)
+    .digest('hex');
+
+  const expectedBuf = Buffer.from(expected, 'utf8');
+  const providedBuf = Buffer.from(signature.trim(), 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+async function resolveOrderItemsAndSubtotal(
+  client: PoolClient,
+  items: z.infer<typeof orderItemSchema>[]
+): Promise<{ resolvedItems: ResolvedOrderItem[]; computedSubtotal: number | null }> {
+  let computedSubtotal: number | null = 0;
+  const resolvedItems: ResolvedOrderItem[] = [];
+
+  for (const item of items) {
+    const prodRes = await client.query<{
+      id: number;
+      name: string;
+      sku: string | null;
+      unit_price: string | null;
+    }>('SELECT id, name, sku, unit_price FROM products WHERE slug = $1 LIMIT 1', [
+      sanitizeText(item.productSlug),
+    ]);
+
+    const found = prodRes.rows[0];
+    let resolvedVariantId: number | null = null;
+    let resolvedVariantLabel: string | null = item.variantLabel ? sanitizeText(item.variantLabel) : null;
+    let resolvedSku: string | null = found?.sku || (item.sku ? sanitizeText(item.sku) : null);
+    let unitPrice: number | null = found?.unit_price != null ? Number(found.unit_price) : null;
+
+    if (found && (item.variantId || item.variantSku)) {
+      const varRes = item.variantId
+        ? await client.query<{
+            id: number;
+            sku: string | null;
+            variant_name: string | null;
+            attributes: Record<string, string>;
+            unit_price: string | null;
+          }>(
+            'SELECT id, sku, variant_name, attributes, unit_price FROM product_variants WHERE id = $1 AND product_id = $2 AND is_active = TRUE LIMIT 1',
+            [item.variantId, found.id]
+          )
+        : await client.query<{
+            id: number;
+            sku: string | null;
+            variant_name: string | null;
+            attributes: Record<string, string>;
+            unit_price: string | null;
+          }>(
+            'SELECT id, sku, variant_name, attributes, unit_price FROM product_variants WHERE sku = $1 AND product_id = $2 AND is_active = TRUE LIMIT 1',
+            [sanitizeText(item.variantSku || ''), found.id]
+          );
+
+      const foundVar = varRes.rows[0];
+      if (foundVar) {
+        resolvedVariantId = foundVar.id;
+        if (foundVar.sku) resolvedSku = foundVar.sku;
+        if (foundVar.unit_price != null) unitPrice = Number(foundVar.unit_price);
+        const attrText = Object.entries(foundVar.attributes || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(', ');
+        resolvedVariantLabel = foundVar.variant_name || attrText || resolvedVariantLabel;
+      }
+    }
+
+    const lineTotal = unitPrice != null ? Math.round(unitPrice * item.quantity * 100) / 100 : null;
+
+    if (lineTotal == null) {
+      computedSubtotal = null;
+    } else if (computedSubtotal != null) {
+      computedSubtotal = Math.round((computedSubtotal + lineTotal) * 100) / 100;
+    }
+
+    resolvedItems.push({
+      productId: found?.id ?? null,
+      variantId: resolvedVariantId,
+      variantLabel: resolvedVariantLabel,
+      productSlug: sanitizeText(item.productSlug),
+      productName: found?.name || sanitizeText(item.productName),
+      sku: resolvedSku,
+      quantity: item.quantity,
+      unitPrice,
+      lineTotal,
+    });
+  }
+
+  return { resolvedItems, computedSubtotal };
+}
+
+async function insertOrderWithItems(
+  client: PoolClient,
+  params: {
+    orderNumber: string;
+    userId: number | null;
+    data: z.infer<typeof baseCheckoutSchema>;
+    paymentMethod: 'cod' | 'b2b_invoice' | 'razorpay';
+    paymentStatus: 'pending' | 'cod_due';
+    computedSubtotal: number | null;
+    resolvedItems: ResolvedOrderItem[];
+    razorpayOrderId?: string | null;
+  }
+): Promise<{ id: number; order_number: string; created_at: string }> {
+  const { orderNumber, userId, data, paymentMethod, paymentStatus, computedSubtotal, resolvedItems, razorpayOrderId } =
+    params;
+
+  const orderRes = await client.query<{ id: number; order_number: string; created_at: string }>(
+    `
+    INSERT INTO orders (
+      order_number, user_id, customer_name, customer_email, mobile_number,
+      shipping_address, city_area, pincode, company_name, gst_number,
+      payment_method, payment_status, order_status, subtotal_amount, notes, razorpay_order_id
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'placed', $13, $14, $15)
+    RETURNING id, order_number, created_at
+    `,
+    [
+      orderNumber,
+      userId,
+      sanitizeText(data.customerName),
+      data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
+      normalizeMobile(data.mobileNumber),
+      sanitizeMultiline(data.shippingAddress),
+      sanitizeText(data.cityArea),
+      sanitizeText(data.pincode),
+      data.companyName ? sanitizeText(data.companyName) : null,
+      data.gstNumber ? sanitizeText(data.gstNumber).toUpperCase() : null,
+      paymentMethod,
+      paymentStatus,
+      computedSubtotal,
+      data.notes ? sanitizeMultiline(data.notes) : null,
+      razorpayOrderId ?? null,
+    ]
+  );
+
+  const createdOrder = orderRes.rows[0];
+
+  // Auto-save delivery address to PostgreSQL user_addresses when user is signed in
+  if (userId && data.saveAddress !== false) {
+    const cleanAddr = sanitizeMultiline(data.shippingAddress);
+    const cleanPin = sanitizeText(data.pincode);
+    const parts = sanitizeText(data.cityArea).split(',').map((s) => s.trim());
+    const resolvedCity = sanitizeText(data.cityName) || parts[0] || '';
+    const resolvedState = sanitizeText(data.stateName) || parts[1] || '';
+
+    const existingAddr = await client.query<{ id: number }>(
+      `
+      SELECT id
+      FROM user_addresses
+      WHERE user_id = $1
+        AND LOWER(TRIM(shipping_address)) = LOWER($2)
+        AND TRIM(pincode) = $3
+      LIMIT 1
+      `,
+      [userId, cleanAddr, cleanPin]
+    );
+
+    if (existingAddr.rows[0]) {
+      await client.query(
+        `
+        UPDATE user_addresses
+        SET recipient_name = $1, mobile_number = $2, email = $3,
+            state_name = $4, city_name = $5, updated_at = NOW()
+        WHERE id = $6
+        `,
+        [
+          sanitizeText(data.customerName),
+          normalizeMobile(data.mobileNumber),
+          data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
+          resolvedState,
+          resolvedCity,
+          existingAddr.rows[0].id,
+        ]
+      );
+    } else {
+      const countRes = await client.query<{ cnt: string }>(
+        'SELECT COUNT(*)::text AS cnt FROM user_addresses WHERE user_id = $1',
+        [userId]
+      );
+      const isFirst = Number(countRes.rows[0]?.cnt || 0) === 0;
+      await client.query(
+        `
+        INSERT INTO user_addresses (
+          user_id, label, recipient_name, mobile_number, email,
+          shipping_address, state_name, city_name, pincode, is_default
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        `,
+        [
+          userId,
+          sanitizeText(data.addressLabel || 'Home'),
+          sanitizeText(data.customerName),
+          normalizeMobile(data.mobileNumber),
+          data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
+          cleanAddr,
+          resolvedState,
+          resolvedCity,
+          cleanPin,
+          isFirst,
+        ]
+      );
+    }
+  }
+
+  for (const ri of resolvedItems) {
+    await client.query(
+      `
+      INSERT INTO order_items (
+        order_id, product_id, variant_id, variant_label, product_slug, product_name, sku, quantity, unit_price, line_total
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `,
+      [
+        createdOrder.id,
+        ri.productId,
+        ri.variantId,
+        ri.variantLabel,
+        ri.productSlug,
+        ri.productName,
+        ri.sku,
+        ri.quantity,
+        ri.unitPrice,
+        ri.lineTotal,
+      ]
+    );
+  }
+
+  return createdOrder;
+}
+
+// GET /api/orders/payment-config
+ordersRouter.get('/payment-config', (_req: Request, res: Response) => {
+  const configured = isRazorpayConfigured();
+  const mode = !configured
+    ? 'unconfigured'
+    : env.razorpayKeyId.startsWith('rzp_test_')
+      ? 'test'
+      : 'live';
+
+  res.json({
+    razorpayEnabled: configured,
+    mode,
+  });
+});
+
+// POST /api/orders — Cash on Delivery (COD) and B2B Invoice orders
 ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
   const parsed = createOrderSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -76,146 +393,19 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
   try {
     await client.query('BEGIN');
 
-    let computedSubtotal: number | null = 0;
-    const resolvedItems: Array<{
-      productId: number | null;
-      variantId: number | null;
-      variantLabel: string | null;
-      productSlug: string;
-      productName: string;
-      sku: string | null;
-      quantity: number;
-      unitPrice: number | null;
-      lineTotal: number | null;
-    }> = [];
-
-    for (const item of data.items) {
-      const prodRes = await client.query<{
-        id: number;
-        name: string;
-        sku: string | null;
-        unit_price: string | null;
-      }>('SELECT id, name, sku, unit_price FROM products WHERE slug = $1 LIMIT 1', [
-        sanitizeText(item.productSlug),
-      ]);
-
-      const found = prodRes.rows[0];
-      let resolvedVariantId: number | null = null;
-      let resolvedVariantLabel: string | null = item.variantLabel ? sanitizeText(item.variantLabel) : null;
-      let resolvedSku: string | null = found?.sku || (item.sku ? sanitizeText(item.sku) : null);
-      let unitPrice: number | null = found?.unit_price != null ? Number(found.unit_price) : null;
-
-      if (found && (item.variantId || item.variantSku)) {
-        const varRes = item.variantId
-          ? await client.query<{
-              id: number;
-              sku: string | null;
-              variant_name: string | null;
-              attributes: Record<string, string>;
-              unit_price: string | null;
-            }>(
-              'SELECT id, sku, variant_name, attributes, unit_price FROM product_variants WHERE id = $1 AND product_id = $2 AND is_active = TRUE LIMIT 1',
-              [item.variantId, found.id]
-            )
-          : await client.query<{
-              id: number;
-              sku: string | null;
-              variant_name: string | null;
-              attributes: Record<string, string>;
-              unit_price: string | null;
-            }>(
-              'SELECT id, sku, variant_name, attributes, unit_price FROM product_variants WHERE sku = $1 AND product_id = $2 AND is_active = TRUE LIMIT 1',
-              [sanitizeText(item.variantSku || ''), found.id]
-            );
-
-        const foundVar = varRes.rows[0];
-        if (foundVar) {
-          resolvedVariantId = foundVar.id;
-          if (foundVar.sku) resolvedSku = foundVar.sku;
-          if (foundVar.unit_price != null) unitPrice = Number(foundVar.unit_price);
-          const attrText = Object.entries(foundVar.attributes || {})
-            .map(([k, v]) => `${k}: ${v}`)
-            .join(', ');
-          resolvedVariantLabel = foundVar.variant_name || attrText || resolvedVariantLabel;
-        }
-      }
-
-      const lineTotal = unitPrice != null ? unitPrice * item.quantity : null;
-
-      if (lineTotal == null) {
-        computedSubtotal = null;
-      } else if (computedSubtotal != null) {
-        computedSubtotal += lineTotal;
-      }
-
-      resolvedItems.push({
-        productId: found?.id ?? null,
-        variantId: resolvedVariantId,
-        variantLabel: resolvedVariantLabel,
-        productSlug: sanitizeText(item.productSlug),
-        productName: found?.name || sanitizeText(item.productName),
-        sku: resolvedSku,
-        quantity: item.quantity,
-        unitPrice,
-        lineTotal,
-      });
-    }
-
+    const { resolvedItems, computedSubtotal } = await resolveOrderItemsAndSubtotal(client, data.items);
     const orderNumber = generateOrderNumber();
     const paymentStatus = data.paymentMethod === 'cod' ? 'cod_due' : 'pending';
 
-    const orderRes = await client.query<{ id: number; order_number: string; created_at: string }>(
-      `
-      INSERT INTO orders (
-        order_number, user_id, customer_name, customer_email, mobile_number,
-        shipping_address, city_area, pincode, company_name, gst_number,
-        payment_method, payment_status, order_status, subtotal_amount, notes
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'placed', $13, $14)
-      RETURNING id, order_number, created_at
-      `,
-      [
-        orderNumber,
-        session?.userId ?? null,
-        sanitizeText(data.customerName),
-        data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
-        normalizeMobile(data.mobileNumber),
-        sanitizeMultiline(data.shippingAddress),
-        sanitizeText(data.cityArea),
-        sanitizeText(data.pincode),
-        data.companyName ? sanitizeText(data.companyName) : null,
-        data.gstNumber ? sanitizeText(data.gstNumber).toUpperCase() : null,
-        data.paymentMethod,
-        paymentStatus,
-        computedSubtotal,
-        data.notes ? sanitizeMultiline(data.notes) : null,
-      ]
-    );
-
-    const createdOrder = orderRes.rows[0];
-
-    for (const ri of resolvedItems) {
-      await client.query(
-        `
-        INSERT INTO order_items (
-          order_id, product_id, variant_id, variant_label, product_slug, product_name, sku, quantity, unit_price, line_total
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        `,
-        [
-          createdOrder.id,
-          ri.productId,
-          ri.variantId,
-          ri.variantLabel,
-          ri.productSlug,
-          ri.productName,
-          ri.sku,
-          ri.quantity,
-          ri.unitPrice,
-          ri.lineTotal,
-        ]
-      );
-    }
+    const createdOrder = await insertOrderWithItems(client, {
+      orderNumber,
+      userId: session?.userId ?? null,
+      data,
+      paymentMethod: data.paymentMethod,
+      paymentStatus,
+      computedSubtotal,
+      resolvedItems,
+    });
 
     await client.query('COMMIT');
 
@@ -224,6 +414,7 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
       order: {
         id: createdOrder.id,
         orderNumber: createdOrder.order_number,
+        confirmationToken: createOrderConfirmationToken(createdOrder.order_number, createdOrder.id),
         paymentMethod: data.paymentMethod,
         paymentStatus,
         orderStatus: 'placed',
@@ -241,5 +432,386 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
     next(err);
   } finally {
     client.release();
+  }
+});
+
+// POST /api/orders/razorpay/create — create local pending order + Razorpay order
+ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  if (!isRazorpayConfigured()) {
+    res.status(503).json({
+      error:
+        'Razorpay online payment is not configured on the server yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET or use Cash on Delivery (COD).',
+    });
+    return;
+  }
+
+  const parsed = baseCheckoutSchema.safeParse(req.body);
+  if (!parsed.success) {
+    const fieldErrors: Record<string, string> = {};
+    for (const issue of parsed.error.issues) {
+      const key = String(issue.path[0] || 'form');
+      if (!fieldErrors[key]) fieldErrors[key] = issue.message;
+    }
+    res.status(400).json({ error: 'Please check the highlighted checkout fields.', fieldErrors });
+    return;
+  }
+
+  const data = parsed.data;
+  const session = getSessionFromRequest(req);
+  const pool = getPool();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const { resolvedItems, computedSubtotal } = await resolveOrderItemsAndSubtotal(client, data.items);
+
+    if (computedSubtotal == null || computedSubtotal <= 0) {
+      await client.query('ROLLBACK');
+      res.status(400).json({
+        error:
+          'Online payment requires verified pricing for all items in your cart. Please choose Cash on Delivery (COD) for enquiry-priced items.',
+      });
+      return;
+    }
+
+    const amountInPaise = Math.round(computedSubtotal * 100);
+    if (!Number.isInteger(amountInPaise) || amountInPaise < 100) {
+      await client.query('ROLLBACK');
+      res.status(400).json({
+        error: 'Order total must be at least INR 1.00 for Razorpay checkout.',
+      });
+      return;
+    }
+
+    const orderNumber = generateOrderNumber();
+    const authHeader = Buffer.from(`${env.razorpayKeyId}:${env.razorpayKeySecret}`, 'utf8').toString('base64');
+
+    const rzpResponse = await fetch('https://api.razorpay.com/v1/orders', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${authHeader}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: orderNumber,
+        notes: {
+          order_number: orderNumber,
+          customer_name: sanitizeText(data.customerName),
+          mobile_number: normalizeMobile(data.mobileNumber),
+        },
+      }),
+    });
+
+    const rzpPayload = (await rzpResponse.json()) as {
+      id?: string;
+      amount?: number;
+      currency?: string;
+      error?: { description?: string; reason?: string };
+    };
+
+    if (!rzpResponse.ok || !rzpPayload.id) {
+      await client.query('ROLLBACK');
+      res.status(502).json({
+        error:
+          rzpPayload.error?.description ||
+          'Unable to initialize Razorpay payment order. Please try again or use Cash on Delivery (COD).',
+      });
+      return;
+    }
+
+    const createdOrder = await insertOrderWithItems(client, {
+      orderNumber,
+      userId: session?.userId ?? null,
+      data,
+      paymentMethod: 'razorpay',
+      paymentStatus: 'pending',
+      computedSubtotal,
+      resolvedItems,
+      razorpayOrderId: rzpPayload.id,
+    });
+
+    await client.query('COMMIT');
+
+    res.status(201).json({
+      success: true,
+      keyId: env.razorpayKeyId,
+      order: {
+        id: createdOrder.id,
+        orderNumber: createdOrder.order_number,
+        confirmationToken: createOrderConfirmationToken(createdOrder.order_number, createdOrder.id),
+        paymentMethod: 'razorpay',
+        paymentStatus: 'pending',
+        orderStatus: 'placed',
+        subtotalAmount: computedSubtotal,
+        currency: 'INR',
+        itemCount: resolvedItems.reduce((sum, i) => sum + i.quantity, 0),
+        createdAt: createdOrder.created_at,
+      },
+      razorpayOrder: {
+        id: rzpPayload.id,
+        amount: rzpPayload.amount ?? amountInPaise,
+        currency: rzpPayload.currency ?? 'INR',
+      },
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    next(err);
+  } finally {
+    client.release();
+  }
+});
+
+// POST /api/orders/razorpay/verify — verify Razorpay signature and mark order paid
+ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  if (!isRazorpayConfigured()) {
+    res.status(503).json({ error: 'Razorpay online payment is not configured on the server.' });
+    return;
+  }
+
+  const parsed = verifyRazorpaySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Missing or invalid Razorpay payment verification details.' });
+    return;
+  }
+
+  const { orderNumber, razorpay_order_id, razorpay_payment_id, razorpay_signature } = parsed.data;
+  const pool = getPool();
+
+  try {
+    const existingRes = await pool.query<{
+      id: number;
+      order_number: string;
+      payment_status: string;
+      order_status: string;
+      subtotal_amount: string | null;
+      razorpay_order_id: string | null;
+      razorpay_payment_id: string | null;
+    }>(
+      `
+      SELECT id, order_number, payment_status, order_status, subtotal_amount, razorpay_order_id, razorpay_payment_id
+      FROM orders
+      WHERE order_number = $1 AND razorpay_order_id = $2
+      LIMIT 1
+      `,
+      [sanitizeText(orderNumber), sanitizeText(razorpay_order_id)]
+    );
+
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Matching Razorpay order was not found.' });
+      return;
+    }
+
+    const itemCountRes = await pool.query<{ item_count: string }>(
+      'SELECT COALESCE(SUM(quantity), 0)::text AS item_count FROM order_items WHERE order_id = $1',
+      [existing.id]
+    );
+    const verifiedItemCount = Number(itemCountRes.rows[0]?.item_count || 0);
+
+    if (
+      existing.payment_status === 'paid' &&
+      existing.razorpay_payment_id === razorpay_payment_id
+    ) {
+      res.json({
+        success: true,
+        order: {
+          id: existing.id,
+          orderNumber: existing.order_number,
+          confirmationToken: createOrderConfirmationToken(existing.order_number, existing.id),
+          paymentMethod: 'razorpay',
+          paymentStatus: 'paid',
+          orderStatus: existing.order_status,
+          subtotalAmount: existing.subtotal_amount != null ? Number(existing.subtotal_amount) : null,
+          razorpayPaymentId: existing.razorpay_payment_id,
+          itemCount: verifiedItemCount,
+        },
+        message: 'Your Razorpay payment is confirmed and your order is placed.',
+      });
+      return;
+    }
+
+    const isValid = verifyRazorpaySignature(
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature
+    );
+
+    if (!isValid) {
+      await pool.query(
+        `
+        UPDATE orders
+        SET payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+            updated_at = NOW()
+        WHERE id = $1
+        `,
+        [existing.id]
+      );
+      res.status(400).json({ error: 'Payment signature verification failed. Please contact support if amount was debited.' });
+      return;
+    }
+
+    const updRes = await pool.query<{
+      id: number;
+      order_number: string;
+      payment_status: string;
+      order_status: string;
+      subtotal_amount: string | null;
+      razorpay_payment_id: string | null;
+      paid_at: string;
+    }>(
+      `
+      UPDATE orders
+      SET
+        payment_status = 'paid',
+        order_status = CASE WHEN order_status = 'placed' THEN 'confirmed' ELSE order_status END,
+        razorpay_payment_id = $1,
+        razorpay_signature = $2,
+        paid_at = NOW(),
+        updated_at = NOW()
+      WHERE id = $3
+      RETURNING id, order_number, payment_status, order_status, subtotal_amount, razorpay_payment_id, paid_at
+      `,
+      [sanitizeText(razorpay_payment_id), sanitizeText(razorpay_signature), existing.id]
+    );
+
+    const updated = updRes.rows[0];
+    res.json({
+      success: true,
+      order: {
+        id: updated.id,
+        orderNumber: updated.order_number,
+        confirmationToken: createOrderConfirmationToken(updated.order_number, updated.id),
+        paymentMethod: 'razorpay',
+        paymentStatus: updated.payment_status,
+        orderStatus: updated.order_status,
+        subtotalAmount: updated.subtotal_amount != null ? Number(updated.subtotal_amount) : null,
+        razorpayPaymentId: updated.razorpay_payment_id,
+        itemCount: verifiedItemCount,
+        paidAt: updated.paid_at,
+      },
+      message: 'Payment verified successfully. Your Auro Water order is confirmed!',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/orders/razorpay/failure — record failed payment attempt cleanly
+ordersRouter.post('/razorpay/failure', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = failureRazorpaySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid failure payload.' });
+    return;
+  }
+
+  const { orderNumber, razorpay_order_id, reason } = parsed.data;
+  const pool = getPool();
+  try {
+    const cleanReason = reason ? sanitizeMultiline(reason) : null;
+    await pool.query(
+      `
+      UPDATE orders
+      SET
+        payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+        notes = CASE
+          WHEN $3::text IS NOT NULL AND $3::text <> '' THEN
+            COALESCE(notes || E'\n', '') || 'Razorpay payment failed: ' || $3::text
+          ELSE notes
+        END,
+        updated_at = NOW()
+      WHERE order_number = $1 AND razorpay_order_id = $2
+      `,
+      [sanitizeText(orderNumber), sanitizeText(razorpay_order_id), cleanReason]
+    );
+
+    res.json({ success: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/orders/:orderNumber — fetch live non-PII confirmation summary via signed token or authenticated owner
+ordersRouter.get('/:orderNumber', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const orderNumber = sanitizeText(String(req.params.orderNumber || ''));
+    if (!orderNumber) {
+      res.status(400).json({ error: 'Order reference is required.' });
+      return;
+    }
+
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const session = getSessionFromRequest(req);
+    const pool = getPool();
+
+    const orderRes = await pool.query<{
+      id: number;
+      order_number: string;
+      user_id: number | null;
+      payment_method: string;
+      payment_status: string;
+      order_status: string;
+      subtotal_amount: string | null;
+      currency: string;
+      razorpay_payment_id: string | null;
+      paid_at: string | null;
+      created_at: string;
+      item_count: string;
+    }>(
+      `
+      SELECT
+        o.id, o.order_number, o.user_id, o.payment_method, o.payment_status,
+        o.order_status, o.subtotal_amount, o.currency, o.razorpay_payment_id,
+        o.paid_at, o.created_at,
+        COALESCE(SUM(oi.quantity), 0)::text AS item_count
+      FROM orders o
+      LEFT JOIN order_items oi ON oi.order_id = o.id
+      WHERE o.order_number = $1
+      GROUP BY o.id
+      LIMIT 1
+      `,
+      [orderNumber]
+    );
+
+    const order = orderRes.rows[0];
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+
+    const hasValidToken = verifyOrderConfirmationToken(order.order_number, order.id, token);
+    const hasSessionAccess =
+      Boolean(session) &&
+      (session!.role === 'admin' || (order.user_id != null && order.user_id === session!.userId));
+
+    if (!hasValidToken && !hasSessionAccess) {
+      res.status(session || token ? 403 : 401).json({
+        error: 'Sign in or use your order confirmation link to view this order summary.',
+      });
+      return;
+    }
+
+    res.json({
+      order: {
+        id: order.id,
+        orderNumber: order.order_number,
+        confirmationToken: hasValidToken
+          ? token
+          : createOrderConfirmationToken(order.order_number, order.id),
+        paymentMethod: order.payment_method,
+        paymentStatus: order.payment_status,
+        orderStatus: order.order_status,
+        subtotalAmount: order.subtotal_amount != null ? Number(order.subtotal_amount) : null,
+        currency: order.currency,
+        itemCount: Number(order.item_count || 0),
+        razorpayPaymentId: order.razorpay_payment_id,
+        paidAt: order.paid_at,
+        createdAt: order.created_at,
+      },
+    });
+  } catch (err) {
+    next(err);
   }
 });
