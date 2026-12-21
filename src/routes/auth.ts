@@ -169,16 +169,20 @@ authRouter.post('/signup', authLimiter, async (req: Request, res: Response, next
     );
 
     const user = insertRes.rows[0];
-    const token = createSessionToken({
-      userId: user.id,
-      email: user.email,
-      role: user.role,
-      accountType: user.account_type,
-    });
+    const token = createSessionToken(
+      {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        accountType: user.account_type,
+      },
+      true
+    );
     setSessionCookie(res, token);
 
     res.status(201).json({
       user: formatUserRow(user),
+      token,
     });
   } catch (err) {
     next(err);
@@ -231,16 +235,20 @@ authRouter.post('/signin', authLimiter, async (req: Request, res: Response, next
       return;
     }
 
-    const token = createSessionToken({
-      userId: user.id,
-      email: user.email,
-      role: user.role,
-      accountType: user.account_type,
-    });
+    const token = createSessionToken(
+      {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+        accountType: user.account_type,
+      },
+      parsed.data.rememberMe
+    );
     setSessionCookie(res, token, parsed.data.rememberMe);
 
     res.json({
       user: formatUserRow(user),
+      token,
     });
   } catch (err) {
     next(err);

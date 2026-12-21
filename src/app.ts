@@ -50,6 +50,7 @@ export function createApp() {
   );
 
   app.use(express.json({ limit: '5mb' }));
+  app.use(express.urlencoded({ extended: true }));
 
   app.use('/api/health', healthRouter);
   app.use('/api/banners', bannersRouter);

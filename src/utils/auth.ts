@@ -32,10 +32,14 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
-export function createSessionToken(payload: Omit<SessionPayload, 'exp'>): string {
+export function createSessionToken(
+  payload: Omit<SessionPayload, 'exp'>,
+  persistent = true
+): string {
+  const ttl = persistent ? REMEMBER_ME_TTL_SECONDS : SESSION_TTL_SECONDS;
   const fullPayload: SessionPayload = {
     ...payload,
-    exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
+    exp: Math.floor(Date.now() / 1000) + ttl,
   };
   const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
   const sig = crypto
@@ -86,6 +90,14 @@ export function parseCookieHeader(cookieHeader?: string): Record<string, string>
 }
 
 export function getSessionFromRequest(req: Request): SessionPayload | null {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (bearer) {
+      const payload = verifySessionToken(bearer);
+      if (payload) return payload;
+    }
+  }
   const cookies = parseCookieHeader(req.headers.cookie);
   const token = cookies[SESSION_COOKIE_NAME];
   if (!token) return null;

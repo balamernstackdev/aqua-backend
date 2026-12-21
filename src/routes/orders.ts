@@ -118,6 +118,86 @@ function verifyOrderConfirmationToken(
   return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
+function getAllowedFrontendOrigins(): string[] {
+  const defaults = [
+    'https://aqua-one-sigma.vercel.app',
+    'http://localhost:5172',
+    'http://127.0.0.1:5172',
+    'http://localhost:3000',
+  ];
+  return Array.from(
+    new Set(
+      [...env.corsOrigin.split(','), ...defaults]
+        .map((o) => o.trim().replace(/\/+$/, ''))
+        .filter((o) => Boolean(o) && o !== '*')
+    )
+  );
+}
+
+function resolveSafeFrontendOrigin(candidate?: string | null): string {
+  const allowed = getAllowedFrontendOrigins();
+  const fallback = allowed[0] || 'https://aqua-one-sigma.vercel.app';
+  if (!candidate) return fallback;
+  try {
+    const parsed = new URL(String(candidate).trim());
+    const normalized = parsed.origin.replace(/\/+$/, '');
+    if (allowed.includes(normalized)) {
+      return normalized;
+    }
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    ) {
+      return normalized;
+    }
+  } catch {
+    // invalid candidate URL; fall back safely
+  }
+  return fallback;
+}
+
+function extractBodyString(body: Record<string, unknown>, key: string): string {
+  const val = body[key];
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function extractRazorpayCallbackError(body: Record<string, unknown>): {
+  reason: string;
+  orderIdFromMeta: string;
+} {
+  const errorObj =
+    body.error && typeof body.error === 'object' ? (body.error as Record<string, unknown>) : null;
+  const desc =
+    extractBodyString(body, 'error[description]') ||
+    (errorObj && typeof errorObj.description === 'string' ? errorObj.description.trim() : '');
+  const reasonText =
+    extractBodyString(body, 'error[reason]') ||
+    (errorObj && typeof errorObj.reason === 'string' ? errorObj.reason.trim() : '');
+  const rawMeta =
+    extractBodyString(body, 'error[metadata]') ||
+    (errorObj && typeof errorObj.metadata === 'string' ? errorObj.metadata.trim() : '');
+
+  let orderIdFromMeta = '';
+  if (rawMeta) {
+    try {
+      const parsedMeta = JSON.parse(rawMeta) as { order_id?: string };
+      if (typeof parsedMeta.order_id === 'string') {
+        orderIdFromMeta = parsedMeta.order_id.trim();
+      }
+    } catch {
+      // ignore malformed metadata JSON
+    }
+  } else if (errorObj && errorObj.metadata && typeof errorObj.metadata === 'object') {
+    const metaOrderId = (errorObj.metadata as { order_id?: unknown }).order_id;
+    if (typeof metaOrderId === 'string') orderIdFromMeta = metaOrderId.trim();
+  }
+
+  return {
+    reason: desc || reasonText || 'Payment failed or was cancelled.',
+    orderIdFromMeta,
+  };
+}
+
 function verifyRazorpaySignature(
   razorpayOrderId: string,
   razorpayPaymentId: string,
@@ -844,6 +924,248 @@ ordersRouter.post('/razorpay/failure', orderLimiter, async (req: Request, res: R
     res.json({ success: true });
   } catch (err) {
     next(err);
+  }
+});
+
+// GET /api/orders/razorpay/callback — graceful fallback if user visits callback URL directly
+ordersRouter.get('/razorpay/callback', (req: Request, res: Response) => {
+  const returnOrigin = resolveSafeFrontendOrigin(
+    typeof req.query.return_origin === 'string' ? req.query.return_origin : req.headers.referer
+  );
+  res.redirect(303, `${returnOrigin}/checkout`);
+});
+
+// POST /api/orders/razorpay/callback — Hosted Checkout redirect callback (form-urlencoded POST)
+ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: Response) => {
+  const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+  const returnOrigin = resolveSafeFrontendOrigin(
+    typeof req.query.return_origin === 'string' ? req.query.return_origin : req.headers.origin || req.headers.referer
+  );
+  const queryOrderNumber = typeof req.query.order === 'string' ? sanitizeText(req.query.order) : '';
+
+  const razorpayOrderId = extractBodyString(body, 'razorpay_order_id');
+  const razorpayPaymentId = extractBodyString(body, 'razorpay_payment_id');
+  const razorpaySignature = extractBodyString(body, 'razorpay_signature');
+
+  const redirectToFailure = (message: string, orderRef?: string) => {
+    const params = new URLSearchParams({ payment_error: message });
+    if (orderRef) params.set('order', orderRef);
+    res.redirect(303, `${returnOrigin}/checkout?${params.toString()}`);
+  };
+
+  try {
+    const pool = getPool();
+
+    // Handle failure / cancel payload from Razorpay Hosted Checkout
+    if (!razorpayPaymentId || !razorpaySignature) {
+      const { reason, orderIdFromMeta } = extractRazorpayCallbackError(body);
+      const effectiveRzpOrderId = razorpayOrderId || orderIdFromMeta;
+      const cleanReason = sanitizeMultiline(reason);
+
+      let matchedOrderNumber = queryOrderNumber;
+      if (effectiveRzpOrderId || queryOrderNumber) {
+        const failRes = await pool.query<{
+          id: number;
+          user_id: number | null;
+          customer_email: string | null;
+          customer_name: string;
+          order_number: string;
+          order_status: string;
+          subtotal_amount: string | null;
+        }>(
+          effectiveRzpOrderId
+            ? `
+              UPDATE orders
+              SET
+                payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+                notes = CASE
+                  WHEN $2::text IS NOT NULL AND $2::text <> '' THEN
+                    COALESCE(notes || E'\n', '') || 'Razorpay payment failed: ' || $2::text
+                  ELSE notes
+                END,
+                updated_at = NOW()
+              WHERE razorpay_order_id = $1
+              RETURNING id, user_id, customer_email, customer_name, order_number, order_status, subtotal_amount
+              `
+            : `
+              UPDATE orders
+              SET
+                payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+                notes = CASE
+                  WHEN $2::text IS NOT NULL AND $2::text <> '' THEN
+                    COALESCE(notes || E'\n', '') || 'Razorpay payment failed: ' || $2::text
+                  ELSE notes
+                END,
+                updated_at = NOW()
+              WHERE order_number = $1 AND payment_method = 'razorpay'
+              RETURNING id, user_id, customer_email, customer_name, order_number, order_status, subtotal_amount
+              `,
+          [effectiveRzpOrderId || queryOrderNumber, cleanReason]
+        );
+        const failedOrder = failRes.rows[0];
+        if (failedOrder) {
+          matchedOrderNumber = failedOrder.order_number;
+          void notifyOrderPaymentEvent({
+            userId: failedOrder.user_id,
+            customerEmail: failedOrder.customer_email,
+            customerName: failedOrder.customer_name,
+            orderId: failedOrder.id,
+            orderNumber: failedOrder.order_number,
+            outcome: 'failed',
+            orderStatus: failedOrder.order_status,
+            subtotalAmount: failedOrder.subtotal_amount != null ? Number(failedOrder.subtotal_amount) : null,
+            reason: cleanReason,
+          });
+        }
+      }
+
+      redirectToFailure(cleanReason, matchedOrderNumber || undefined);
+      return;
+    }
+
+    const rzpCreds = await getResolvedRazorpayCredentials();
+    if (!rzpCreds.configured) {
+      redirectToFailure('Razorpay payment verification is temporarily unavailable.', queryOrderNumber || undefined);
+      return;
+    }
+
+    if (!razorpayOrderId) {
+      redirectToFailure('Missing Razorpay order reference in payment response.', queryOrderNumber || undefined);
+      return;
+    }
+
+    const existingRes = await pool.query<{
+      id: number;
+      user_id: number | null;
+      customer_email: string | null;
+      customer_name: string;
+      order_number: string;
+      payment_status: string;
+      order_status: string;
+      subtotal_amount: string | null;
+      razorpay_payment_id: string | null;
+    }>(
+      `
+      SELECT id, user_id, customer_email, customer_name, order_number, payment_status, order_status, subtotal_amount, razorpay_payment_id
+      FROM orders
+      WHERE razorpay_order_id = $1
+      LIMIT 1
+      `,
+      [sanitizeText(razorpayOrderId)]
+    );
+
+    const existing = existingRes.rows[0];
+    if (!existing) {
+      redirectToFailure('Matching Razorpay order was not found.', queryOrderNumber || undefined);
+      return;
+    }
+
+    const token = createOrderConfirmationToken(existing.order_number, existing.id);
+    if (existing.payment_status === 'paid' && existing.razorpay_payment_id === razorpayPaymentId) {
+      res.redirect(
+        303,
+        `${returnOrigin}/checkout/success?order=${encodeURIComponent(existing.order_number)}&token=${encodeURIComponent(token)}&paid=1`
+      );
+      return;
+    }
+
+    const isValid = verifyRazorpaySignature(
+      razorpayOrderId,
+      razorpayPaymentId,
+      razorpaySignature,
+      rzpCreds.keySecret
+    );
+
+    if (!isValid) {
+      await pool.query(
+        `
+        UPDATE orders
+        SET payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+            updated_at = NOW()
+        WHERE id = $1
+        `,
+        [existing.id]
+      );
+      void notifyOrderPaymentEvent({
+        userId: existing.user_id,
+        customerEmail: existing.customer_email,
+        customerName: existing.customer_name,
+        orderId: existing.id,
+        orderNumber: existing.order_number,
+        outcome: 'failed',
+        orderStatus: existing.order_status,
+        subtotalAmount: existing.subtotal_amount != null ? Number(existing.subtotal_amount) : null,
+        reason: 'Payment signature verification failed.',
+      });
+      redirectToFailure(
+        'Payment signature verification failed. Please contact support if amount was debited.',
+        existing.order_number
+      );
+      return;
+    }
+
+    const client = await pool.connect();
+    let updated: {
+      id: number;
+      order_number: string;
+      order_status: string;
+      subtotal_amount: string | null;
+    };
+    try {
+      await client.query('BEGIN');
+      const updRes = await client.query<{
+        id: number;
+        order_number: string;
+        order_status: string;
+        subtotal_amount: string | null;
+      }>(
+        `
+        UPDATE orders
+        SET
+          payment_status = 'paid',
+          order_status = CASE WHEN order_status = 'placed' THEN 'confirmed' ELSE order_status END,
+          confirmed_at = COALESCE(confirmed_at, NOW()),
+          razorpay_payment_id = $1,
+          razorpay_signature = $2,
+          paid_at = NOW(),
+          updated_at = NOW()
+        WHERE id = $3
+        RETURNING id, order_number, order_status, subtotal_amount
+        `,
+        [sanitizeText(razorpayPaymentId), sanitizeText(razorpaySignature), existing.id]
+      );
+      updated = updRes.rows[0];
+      await client.query('COMMIT');
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
+    }
+
+    invalidateCatalogueCache();
+    void notifyOrderPaymentEvent({
+      userId: existing.user_id,
+      customerEmail: existing.customer_email,
+      customerName: existing.customer_name,
+      orderId: updated.id,
+      orderNumber: updated.order_number,
+      outcome: 'paid',
+      orderStatus: updated.order_status,
+      subtotalAmount: updated.subtotal_amount != null ? Number(updated.subtotal_amount) : null,
+    });
+
+    const successToken = createOrderConfirmationToken(updated.order_number, updated.id);
+    res.redirect(
+      303,
+      `${returnOrigin}/checkout/success?order=${encodeURIComponent(updated.order_number)}&token=${encodeURIComponent(successToken)}&paid=1`
+    );
+  } catch (err) {
+    console.error('[Razorpay Callback Error]', err instanceof Error ? err.message : err);
+    redirectToFailure(
+      'Unable to confirm your payment right now. Please check your Orders page or contact support.',
+      queryOrderNumber || undefined
+    );
   }
 });
 
