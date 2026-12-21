@@ -30,22 +30,32 @@ export function createApp() {
   );
 
   app.use(
-    cors({
-      origin: (origin, callback) => {
-        const normalizedOrigin = origin ? origin.replace(/\/+$/, '') : '';
-        if (
-          !origin ||
-          allowedOrigins.includes('*') ||
-          allowedOrigins.includes(normalizedOrigin)
-        ) {
-          callback(null, true);
-          return;
-        }
-        callback(new Error('CORS origin not allowed'));
-      },
-      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
-      credentials: true,
+    cors((req, callback) => {
+      // Razorpay Hosted Checkout returns via a top-level cross-site form POST
+      // from api.razorpay.com / checkout.razorpay.com. It is authenticated via
+      // HMAC signature verification (never browser cookies), so never reject it
+      // in CORS middleware.
+      if (req.path === '/api/orders/razorpay/callback') {
+        callback(null, { origin: false, credentials: false });
+        return;
+      }
+
+      const origin = req.header('Origin');
+      const normalizedOrigin = origin ? origin.replace(/\/+$/, '') : '';
+      if (
+        !origin ||
+        allowedOrigins.includes('*') ||
+        allowedOrigins.includes(normalizedOrigin)
+      ) {
+        callback(null, {
+          origin: true,
+          methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+          allowedHeaders: ['Content-Type', 'Authorization'],
+          credentials: true,
+        });
+        return;
+      }
+      callback(null, { origin: false });
     })
   );
 
