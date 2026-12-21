@@ -7,6 +7,9 @@ import { env } from '../config/env';
 import { getPool } from '../db/pool';
 import { getSessionFromRequest } from '../utils/auth';
 import { normalizeMobile, sanitizeMultiline, sanitizeText } from '../utils/sanitize';
+import { deductInventoryForOrder } from '../services/inventory';
+import { getOrdersPaymentsSettings, getResolvedRazorpayCredentials } from '../services/settings';
+import { invalidateCatalogueCache } from '../utils/catalogueCache';
 
 export const ordersRouter = Router();
 
@@ -95,10 +98,6 @@ function generateOrderNumber(): string {
   return `AW-${ymd}-${rand}`;
 }
 
-function isRazorpayConfigured(): boolean {
-  return Boolean(env.razorpayKeyId && env.razorpayKeySecret);
-}
-
 function createOrderConfirmationToken(orderNumber: string, orderId: number): string {
   return crypto
     .createHmac('sha256', env.sessionSecret)
@@ -122,10 +121,11 @@ function verifyOrderConfirmationToken(
 function verifyRazorpaySignature(
   razorpayOrderId: string,
   razorpayPaymentId: string,
-  signature: string
+  signature: string,
+  keySecret: string
 ): boolean {
   const expected = crypto
-    .createHmac('sha256', env.razorpayKeySecret)
+    .createHmac('sha256', keySecret)
     .update(`${razorpayOrderId}|${razorpayPaymentId}`)
     .digest('hex');
 
@@ -358,17 +358,18 @@ async function insertOrderWithItems(
 }
 
 // GET /api/orders/payment-config
-ordersRouter.get('/payment-config', (_req: Request, res: Response) => {
-  const configured = isRazorpayConfigured();
-  const mode = !configured
-    ? 'unconfigured'
-    : env.razorpayKeyId.startsWith('rzp_test_')
-      ? 'test'
-      : 'live';
+ordersRouter.get('/payment-config', async (_req: Request, res: Response) => {
+  const [rzpCreds, orderSettings] = await Promise.all([
+    getResolvedRazorpayCredentials(),
+    getOrdersPaymentsSettings(),
+  ]);
 
   res.json({
-    razorpayEnabled: configured,
-    mode,
+    razorpayEnabled: rzpCreds.configured && orderSettings.razorpayEnabled,
+    codEnabled: orderSettings.codEnabled,
+    b2bInvoiceEnabled: orderSettings.b2bInvoiceEnabled,
+    codInstructions: orderSettings.codInstructions || null,
+    mode: rzpCreds.mode,
   });
 });
 
@@ -386,6 +387,16 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
   }
 
   const data = parsed.data;
+  const orderSettings = await getOrdersPaymentsSettings();
+  if (data.paymentMethod === 'cod' && !orderSettings.codEnabled) {
+    res.status(400).json({ error: 'Cash on Delivery (COD) is currently disabled by the store administrator.' });
+    return;
+  }
+  if (data.paymentMethod === 'b2b_invoice' && !orderSettings.b2bInvoiceEnabled) {
+    res.status(400).json({ error: 'B2B Invoice checkout is currently disabled.' });
+    return;
+  }
+
   const session = getSessionFromRequest(req);
   const pool = getPool();
   const client = await pool.connect();
@@ -437,10 +448,21 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
 
 // POST /api/orders/razorpay/create — create local pending order + Razorpay order
 ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
-  if (!isRazorpayConfigured()) {
+  const [orderSettings, rzpCreds] = await Promise.all([
+    getOrdersPaymentsSettings(),
+    getResolvedRazorpayCredentials(),
+  ]);
+  if (!orderSettings.razorpayEnabled) {
+    res.status(400).json({
+      error: 'Online Razorpay checkout is currently disabled by the store administrator.',
+    });
+    return;
+  }
+
+  if (!rzpCreds.configured) {
     res.status(503).json({
       error:
-        'Razorpay online payment is not configured on the server yet. Please set RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET or use Cash on Delivery (COD).',
+        'Razorpay online payment is not configured on the server yet. Please configure Razorpay keys in Admin Settings or use Cash on Delivery (COD).',
     });
     return;
   }
@@ -485,7 +507,7 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
     }
 
     const orderNumber = generateOrderNumber();
-    const authHeader = Buffer.from(`${env.razorpayKeyId}:${env.razorpayKeySecret}`, 'utf8').toString('base64');
+    const authHeader = Buffer.from(`${rzpCreds.keyId}:${rzpCreds.keySecret}`, 'utf8').toString('base64');
 
     const rzpResponse = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
@@ -537,7 +559,7 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
 
     res.status(201).json({
       success: true,
-      keyId: env.razorpayKeyId,
+      keyId: rzpCreds.keyId,
       order: {
         id: createdOrder.id,
         orderNumber: createdOrder.order_number,
@@ -566,7 +588,8 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
 
 // POST /api/orders/razorpay/verify — verify Razorpay signature and mark order paid
 ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
-  if (!isRazorpayConfigured()) {
+  const rzpCreds = await getResolvedRazorpayCredentials();
+  if (!rzpCreds.configured) {
     res.status(503).json({ error: 'Razorpay online payment is not configured on the server.' });
     return;
   }
@@ -636,7 +659,8 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
     const isValid = verifyRazorpaySignature(
       razorpay_order_id,
       razorpay_payment_id,
-      razorpay_signature
+      razorpay_signature,
+      rzpCreds.keySecret
     );
 
     if (!isValid) {
@@ -653,7 +677,8 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
       return;
     }
 
-    const updRes = await pool.query<{
+    const client = await pool.connect();
+    let updated: {
       id: number;
       order_number: string;
       payment_status: string;
@@ -661,23 +686,46 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
       subtotal_amount: string | null;
       razorpay_payment_id: string | null;
       paid_at: string;
-    }>(
-      `
-      UPDATE orders
-      SET
-        payment_status = 'paid',
-        order_status = CASE WHEN order_status = 'placed' THEN 'confirmed' ELSE order_status END,
-        razorpay_payment_id = $1,
-        razorpay_signature = $2,
-        paid_at = NOW(),
-        updated_at = NOW()
-      WHERE id = $3
-      RETURNING id, order_number, payment_status, order_status, subtotal_amount, razorpay_payment_id, paid_at
-      `,
-      [sanitizeText(razorpay_payment_id), sanitizeText(razorpay_signature), existing.id]
-    );
+    };
 
-    const updated = updRes.rows[0];
+    try {
+      await client.query('BEGIN');
+      const updRes = await client.query<{
+        id: number;
+        order_number: string;
+        payment_status: string;
+        order_status: string;
+        subtotal_amount: string | null;
+        razorpay_payment_id: string | null;
+        paid_at: string;
+      }>(
+        `
+        UPDATE orders
+        SET
+          payment_status = 'paid',
+          order_status = CASE WHEN order_status = 'placed' THEN 'confirmed' ELSE order_status END,
+          confirmed_at = COALESCE(confirmed_at, NOW()),
+          razorpay_payment_id = $1,
+          razorpay_signature = $2,
+          paid_at = NOW(),
+          updated_at = NOW()
+        WHERE id = $3
+        RETURNING id, order_number, payment_status, order_status, subtotal_amount, razorpay_payment_id, paid_at
+        `,
+        [sanitizeText(razorpay_payment_id), sanitizeText(razorpay_signature), existing.id]
+      );
+      updated = updRes.rows[0];
+      await deductInventoryForOrder(client, existing.id, {
+        reasonPrefix: 'Razorpay payment verified',
+      });
+      await client.query('COMMIT');
+      invalidateCatalogueCache();
+    } catch (txErr) {
+      await client.query('ROLLBACK');
+      throw txErr;
+    } finally {
+      client.release();
+    }
     res.json({
       success: true,
       order: {

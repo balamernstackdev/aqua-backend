@@ -25,4 +25,11 @@ export const env = {
     process.env.SESSION_SECRET || 'auro-water-dev-session-secret-change-in-production',
   razorpayKeyId: (process.env.RAZORPAY_KEY_ID || '').trim(),
   razorpayKeySecret: (process.env.RAZORPAY_KEY_SECRET || '').trim(),
+  smtpHost: (process.env.SMTP_HOST || '').trim(),
+  smtpPort: Number(process.env.SMTP_PORT || 587),
+  smtpSecure: String(process.env.SMTP_SECURE || '').toLowerCase() === 'true',
+  smtpUser: (process.env.SMTP_USER || '').trim(),
+  smtpPass: (process.env.SMTP_PASS || '').trim(),
+  smtpFromName: (process.env.SMTP_FROM_NAME || 'Auro Water').trim(),
+  smtpFromEmail: (process.env.SMTP_FROM_EMAIL || '').trim(),
 };

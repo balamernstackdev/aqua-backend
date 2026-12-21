@@ -382,6 +382,10 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
       query<{
         id: number;
         product_name_snapshot: string | null;
+        product_slug: string | null;
+        product_image_url: string | null;
+        product_image_alt: string | null;
+        product_category_name: string | null;
         intended_use: string;
         city_area: string;
         status: string;
@@ -389,10 +393,42 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         created_at: string;
       }>(
         `
-        SELECT id, product_name_snapshot, intended_use, city_area, status, message, created_at
-        FROM enquiries
-        WHERE user_id = $1
-        ORDER BY created_at DESC
+        SELECT
+          e.id,
+          COALESCE(e.product_name_snapshot, prod.product_name) AS product_name_snapshot,
+          prod.product_slug,
+          prod.image_url AS product_image_url,
+          prod.image_alt AS product_image_alt,
+          prod.category_name AS product_category_name,
+          e.intended_use,
+          e.city_area,
+          e.status,
+          e.message,
+          e.created_at
+        FROM enquiries e
+        LEFT JOIN LATERAL (
+          SELECT
+            p.name AS product_name,
+            p.slug AS product_slug,
+            c.name AS category_name,
+            img.image_url,
+            img.image_alt
+          FROM products p
+          INNER JOIN categories c ON c.id = p.category_id
+          LEFT JOIN LATERAL (
+            SELECT pi.image_url, pi.alt_text AS image_alt
+            FROM product_images pi
+            WHERE pi.product_id = p.id
+            ORDER BY pi.is_primary DESC, pi.display_order ASC, pi.id ASC
+            LIMIT 1
+          ) img ON TRUE
+          WHERE (e.product_id IS NOT NULL AND p.id = e.product_id)
+             OR (e.product_id IS NULL AND e.product_name_snapshot IS NOT NULL AND LOWER(p.name) = LOWER(e.product_name_snapshot))
+          ORDER BY (p.id = e.product_id) DESC NULLS LAST, p.id ASC
+          LIMIT 1
+        ) prod ON TRUE
+        WHERE e.user_id = $1
+        ORDER BY e.created_at DESC
         LIMIT 25
         `,
         [user.id]
@@ -475,6 +511,10 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
       enquiries: enquiriesRes.rows.map((e) => ({
         id: e.id,
         productName: e.product_name_snapshot,
+        productSlug: e.product_slug,
+        productImageUrl: e.product_image_url,
+        productImageAlt: e.product_image_alt,
+        productCategoryName: e.product_category_name,
         intendedUse: e.intended_use,
         cityArea: e.city_area,
         status: e.status,
@@ -614,13 +654,21 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
       notes: string | null;
       razorpay_payment_id: string | null;
       paid_at: string | null;
+      courier_name: string | null;
+      tracking_number: string | null;
+      dispatch_notes: string | null;
+      confirmed_at: string | null;
+      dispatched_at: string | null;
+      delivered_at: string | null;
+      cancelled_at: string | null;
       created_at: string;
     }>(
       `
       SELECT id, order_number, user_id, customer_name, customer_email, mobile_number,
              shipping_address, city_area, pincode, company_name, gst_number,
              payment_method, payment_status, order_status, subtotal_amount, currency, notes,
-             razorpay_payment_id, paid_at, created_at
+             razorpay_payment_id, paid_at, courier_name, tracking_number, dispatch_notes,
+             confirmed_at, dispatched_at, delivered_at, cancelled_at, created_at
       FROM orders
       WHERE order_number = $1
       LIMIT 1
@@ -650,12 +698,34 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
       quantity: number;
       unit_price: string | null;
       line_total: string | null;
+      product_image_url: string | null;
     }>(
       `
-      SELECT id, product_id, variant_id, variant_label, product_slug, product_name, sku, quantity, unit_price, line_total
-      FROM order_items
-      WHERE order_id = $1
-      ORDER BY id ASC
+      SELECT
+        oi.id,
+        oi.product_id,
+        oi.variant_id,
+        oi.variant_label,
+        oi.product_slug,
+        oi.product_name,
+        oi.sku,
+        oi.quantity,
+        oi.unit_price,
+        oi.line_total,
+        pi.image_url AS product_image_url
+      FROM order_items oi
+      LEFT JOIN products p
+        ON (oi.product_id IS NOT NULL AND p.id = oi.product_id)
+        OR (oi.product_id IS NULL AND p.slug = oi.product_slug)
+      LEFT JOIN LATERAL (
+        SELECT image_url
+        FROM product_images
+        WHERE product_id = p.id
+        ORDER BY is_primary DESC, display_order ASC, id ASC
+        LIMIT 1
+      ) pi ON TRUE
+      WHERE oi.order_id = $1
+      ORDER BY oi.id ASC
       `,
       [order.id]
     );
@@ -680,6 +750,13 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
         notes: order.notes,
         razorpayPaymentId: order.razorpay_payment_id,
         paidAt: order.paid_at,
+        courierName: order.courier_name,
+        trackingNumber: order.tracking_number,
+        dispatchNotes: order.dispatch_notes,
+        confirmedAt: order.confirmed_at,
+        dispatchedAt: order.dispatched_at,
+        deliveredAt: order.delivered_at,
+        cancelledAt: order.cancelled_at,
         createdAt: order.created_at,
         items: itemsRes.rows.map((it) => ({
           id: it.id,
@@ -692,6 +769,7 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
           quantity: it.quantity,
           unitPrice: it.unit_price != null ? Number(it.unit_price) : null,
           lineTotal: it.line_total != null ? Number(it.line_total) : null,
+          productImageUrl: it.product_image_url ?? null,
         })),
       },
     });

@@ -25,12 +25,14 @@
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
+    "nodemailer": "^10.6.8",
     "nodemon": "^3.1.14",
     "pg": "^8.13.3",
     "typescript": "^5.9.3",
     "zod": "^3.24.2"
   },
   "devDependencies": {
+    "@types/nodemailer": "^8.0.2",
     "tsx": "^4.19.2"
   }
 }
