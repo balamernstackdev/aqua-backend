@@ -1368,6 +1368,81 @@ adminRouter.post('/products/:productId/variants', async (req: Request, res: Resp
   }
 });
 
+// GET /api/admin/variants/:id — load single variant details for edit form
+adminRouter.get('/variants/:id', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid variant ID.' });
+      return;
+    }
+
+    const result = await query<{
+      id: number;
+      product_id: number;
+      product_name: string;
+      product_slug: string;
+      category_name: string;
+      brand_name: string;
+      sku: string | null;
+      variant_name: string | null;
+      attributes: Record<string, string>;
+      unit_price: string | null;
+      availability_status: string;
+      stock_quantity: number | null;
+      is_default: boolean;
+      is_active: boolean;
+      display_order: number;
+      updated_at: string;
+    }>(
+      `
+      SELECT
+        pv.id, pv.product_id, p.name AS product_name, p.slug AS product_slug,
+        c.name AS category_name, b.name AS brand_name,
+        pv.sku, pv.variant_name, pv.attributes, pv.unit_price,
+        pv.availability_status, pv.stock_quantity, pv.is_default, pv.is_active,
+        pv.display_order, pv.updated_at
+      FROM product_variants pv
+      JOIN products p ON p.id = pv.product_id
+      JOIN categories c ON c.id = p.category_id
+      JOIN brands b ON b.id = p.brand_id
+      WHERE pv.id = $1
+      LIMIT 1
+      `,
+      [id]
+    );
+
+    const v = result.rows[0];
+    if (!v) {
+      res.status(404).json({ error: 'Variant not found.' });
+      return;
+    }
+
+    res.json({
+      item: {
+        id: v.id,
+        productId: v.product_id,
+        productName: v.product_name,
+        productSlug: v.product_slug,
+        categoryName: v.category_name,
+        brandName: v.brand_name,
+        sku: v.sku,
+        variantName: v.variant_name,
+        attributes: v.attributes || {},
+        unitPrice: v.unit_price != null ? Number(v.unit_price) : null,
+        availabilityStatus: v.availability_status,
+        stockQuantity: v.stock_quantity,
+        isDefault: v.is_default,
+        isActive: v.is_active,
+        displayOrder: v.display_order,
+        updatedAt: v.updated_at,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // PATCH /api/admin/variants/:id
 adminRouter.patch('/variants/:id', async (req: Request, res: Response, next: NextFunction) => {
   const id = Number(req.params.id);
