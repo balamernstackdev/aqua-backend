@@ -932,7 +932,7 @@ ordersRouter.get('/razorpay/callback', (req: Request, res: Response) => {
   const returnOrigin = resolveSafeFrontendOrigin(
     typeof req.query.return_origin === 'string' ? req.query.return_origin : req.headers.referer
   );
-  res.redirect(303, `${returnOrigin}/checkout`);
+  res.redirect(303, `${returnOrigin}/cart`);
 });
 
 // POST /api/orders/razorpay/callback — Hosted Checkout redirect callback (form-urlencoded POST)
@@ -950,7 +950,7 @@ ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: 
   const redirectToFailure = (message: string, orderRef?: string) => {
     const params = new URLSearchParams({ payment_error: message });
     if (orderRef) params.set('order', orderRef);
-    res.redirect(303, `${returnOrigin}/checkout?${params.toString()}`);
+    res.redirect(303, `${returnOrigin}/cart?${params.toString()}`);
   };
 
   try {
