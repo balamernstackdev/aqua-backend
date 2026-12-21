@@ -321,9 +321,9 @@ adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunct
           (SELECT COUNT(*) FROM product_variants)::text AS total_variants,
           (SELECT COUNT(*) FROM categories)::text AS total_categories,
           (SELECT COUNT(*) FROM brands)::text AS total_brands,
-          (SELECT COUNT(*) FROM orders)::text AS total_orders,
-          (SELECT COUNT(*) FROM orders WHERE order_status IN ('placed', 'confirmed'))::text AS pending_orders,
-          (SELECT COALESCE(SUM(subtotal_amount), 0) FROM orders WHERE order_status <> 'cancelled')::text AS total_revenue,
+          (SELECT COUNT(*) FROM orders WHERE NOT (payment_method = 'razorpay' AND payment_status IN ('pending', 'failed', 'cancelled')))::text AS total_orders,
+          (SELECT COUNT(*) FROM orders WHERE order_status IN ('placed', 'confirmed') AND NOT (payment_method = 'razorpay' AND payment_status IN ('pending', 'failed', 'cancelled')))::text AS pending_orders,
+          (SELECT COALESCE(SUM(subtotal_amount), 0) FROM orders WHERE order_status <> 'cancelled' AND NOT (payment_method = 'razorpay' AND payment_status IN ('pending', 'failed', 'cancelled')))::text AS total_revenue,
           (SELECT COUNT(*) FROM enquiries)::text AS total_enquiries,
           (SELECT COUNT(*) FROM enquiries WHERE status = 'new')::text AS new_enquiries,
           (SELECT COUNT(*) FROM b2b_service_requests)::text AS total_b2b,
@@ -351,6 +351,7 @@ adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunct
       }>(`
         SELECT id, order_number, customer_name, order_status, payment_status, subtotal_amount, created_at
         FROM orders
+        WHERE NOT (payment_method = 'razorpay' AND payment_status IN ('pending', 'failed', 'cancelled'))
         ORDER BY created_at DESC
         LIMIT 5
       `),
@@ -458,6 +459,7 @@ adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunct
           SELECT DATE(created_at) AS day, COUNT(*)::int AS cnt
           FROM orders
           WHERE created_at >= CURRENT_DATE - ($1::int - 1) * INTERVAL '1 day'
+            AND NOT (payment_method = 'razorpay' AND payment_status IN ('pending', 'failed', 'cancelled'))
           GROUP BY DATE(created_at)
         )
         SELECT
@@ -1776,6 +1778,8 @@ adminRouter.get('/orders', async (req: Request, res: Response, next: NextFunctio
     if (paymentStatus) {
       params.push(paymentStatus);
       conditions.push(`o.payment_status = $${params.length}`);
+    } else {
+      conditions.push(`NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))`);
     }
     if (q) {
       params.push(`%${q}%`);
@@ -2670,7 +2674,9 @@ adminRouter.get('/users', async (req: Request, res: Response, next: NextFunction
              u.company_name, u.city_area, u.is_active, u.created_at,
              COUNT(o.id)::text AS order_count
       FROM users u
-      LEFT JOIN orders o ON o.user_id = u.id
+      LEFT JOIN orders o
+        ON o.user_id = u.id
+        AND NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
       ${where}
       GROUP BY u.id
       ORDER BY u.created_at DESC, u.id DESC
@@ -2798,6 +2804,7 @@ adminRouter.get('/users/:id', async (req: Request, res: Response, next: NextFunc
         FROM orders o
         LEFT JOIN order_items oi ON oi.order_id = o.id
         WHERE o.user_id = $1
+          AND NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
         GROUP BY o.id
         ORDER BY o.created_at DESC, o.id DESC
         LIMIT 50

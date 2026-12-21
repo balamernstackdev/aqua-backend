@@ -79,6 +79,11 @@ const failureRazorpaySchema = z.object({
   reason: z.string().trim().max(500).optional().default(''),
 });
 
+const cancelRazorpaySchema = z.object({
+  orderNumber: z.string().trim().min(1).max(40),
+  token: z.string().trim().max(255).optional().default(''),
+});
+
 interface ResolvedOrderItem {
   productId: number | null;
   variantId: number | null;
@@ -648,17 +653,6 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
 
     await client.query('COMMIT');
 
-    void notifyOrderCreated({
-      userId: session?.userId ?? null,
-      customerEmail: data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
-      customerName: sanitizeText(data.customerName),
-      orderId: createdOrder.id,
-      orderNumber: createdOrder.order_number,
-      paymentMethod: 'razorpay',
-      paymentStatus: 'pending',
-      subtotalAmount: computedSubtotal,
-    });
-
     res.status(201).json({
       success: true,
       keyId: rzpCreds.keyId,
@@ -884,17 +878,14 @@ ordersRouter.post('/razorpay/failure', orderLimiter, async (req: Request, res: R
     const cleanReason = reason ? sanitizeMultiline(reason) : null;
     const failRes = await pool.query<{
       id: number;
-      user_id: number | null;
-      customer_email: string | null;
-      customer_name: string;
       order_number: string;
-      order_status: string;
-      subtotal_amount: string | null;
     }>(
       `
       UPDATE orders
       SET
         payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+        order_status = CASE WHEN payment_status = 'pending' AND order_status = 'placed' THEN 'cancelled' ELSE order_status END,
+        cancelled_at = CASE WHEN payment_status = 'pending' AND order_status = 'placed' THEN COALESCE(cancelled_at, NOW()) ELSE cancelled_at END,
         notes = CASE
           WHEN $3::text IS NOT NULL AND $3::text <> '' THEN
             COALESCE(notes || E'\n', '') || 'Razorpay payment failed: ' || $3::text
@@ -902,26 +893,81 @@ ordersRouter.post('/razorpay/failure', orderLimiter, async (req: Request, res: R
         END,
         updated_at = NOW()
       WHERE order_number = $1 AND razorpay_order_id = $2
-      RETURNING id, user_id, customer_email, customer_name, order_number, order_status, subtotal_amount
+      RETURNING id, order_number
       `,
       [sanitizeText(orderNumber), sanitizeText(razorpay_order_id), cleanReason]
     );
-    const failedOrder = failRes.rows[0];
-    if (failedOrder) {
-      void notifyOrderPaymentEvent({
-        userId: failedOrder.user_id,
-        customerEmail: failedOrder.customer_email,
-        customerName: failedOrder.customer_name,
-        orderId: failedOrder.id,
-        orderNumber: failedOrder.order_number,
-        outcome: 'failed',
-        orderStatus: failedOrder.order_status,
-        subtotalAmount: failedOrder.subtotal_amount != null ? Number(failedOrder.subtotal_amount) : null,
-        reason: cleanReason,
-      });
+
+    res.json({ success: true, cancelled: Boolean(failRes.rows[0]) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/orders/razorpay/cancel — cancel an unpaid Razorpay checkout draft when customer cancels or navigates back
+ordersRouter.post('/razorpay/cancel', orderLimiter, async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = cancelRazorpaySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid cancellation payload.' });
+    return;
+  }
+
+  const orderNumber = sanitizeText(parsed.data.orderNumber);
+  const providedToken = parsed.data.token.trim();
+  const session = getSessionFromRequest(req);
+  const pool = getPool();
+
+  try {
+    const existingRes = await pool.query<{
+      id: number;
+      user_id: number | null;
+      order_number: string;
+      payment_method: string;
+      payment_status: string;
+    }>(
+      `
+      SELECT id, user_id, order_number, payment_method, payment_status
+      FROM orders
+      WHERE order_number = $1
+      LIMIT 1
+      `,
+      [orderNumber]
+    );
+    const existing = existingRes.rows[0];
+    if (!existing || existing.payment_method !== 'razorpay') {
+      res.json({ success: true, cancelled: false });
+      return;
     }
 
-    res.json({ success: true });
+    const tokenValid = verifyOrderConfirmationToken(existing.order_number, existing.id, providedToken);
+    const ownerValid = Boolean(session && existing.user_id && existing.user_id === session.userId);
+    if (!tokenValid && !ownerValid) {
+      res.status(403).json({ error: 'Unable to verify ownership for this checkout attempt.' });
+      return;
+    }
+
+    if (existing.payment_status !== 'pending') {
+      res.json({ success: true, cancelled: false, paymentStatus: existing.payment_status });
+      return;
+    }
+
+    await pool.query(
+      `
+      UPDATE orders
+      SET
+        payment_status = 'cancelled',
+        order_status = CASE WHEN order_status = 'placed' THEN 'cancelled' ELSE order_status END,
+        cancelled_at = COALESCE(cancelled_at, NOW()),
+        notes = COALESCE(notes || E'\n', '') || 'Cancelled by customer at Razorpay payment gateway.',
+        updated_at = NOW()
+      WHERE id = $1
+        AND payment_method = 'razorpay'
+        AND payment_status = 'pending'
+      `,
+      [existing.id]
+    );
+
+    res.json({ success: true, cancelled: true });
   } catch (err) {
     next(err);
   }
@@ -966,18 +1012,15 @@ ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: 
       if (effectiveRzpOrderId || queryOrderNumber) {
         const failRes = await pool.query<{
           id: number;
-          user_id: number | null;
-          customer_email: string | null;
-          customer_name: string;
           order_number: string;
-          order_status: string;
-          subtotal_amount: string | null;
         }>(
           effectiveRzpOrderId
             ? `
               UPDATE orders
               SET
                 payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+                order_status = CASE WHEN payment_status = 'pending' AND order_status = 'placed' THEN 'cancelled' ELSE order_status END,
+                cancelled_at = CASE WHEN payment_status = 'pending' AND order_status = 'placed' THEN COALESCE(cancelled_at, NOW()) ELSE cancelled_at END,
                 notes = CASE
                   WHEN $2::text IS NOT NULL AND $2::text <> '' THEN
                     COALESCE(notes || E'\n', '') || 'Razorpay payment failed: ' || $2::text
@@ -985,12 +1028,14 @@ ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: 
                 END,
                 updated_at = NOW()
               WHERE razorpay_order_id = $1
-              RETURNING id, user_id, customer_email, customer_name, order_number, order_status, subtotal_amount
+              RETURNING id, order_number
               `
             : `
               UPDATE orders
               SET
                 payment_status = CASE WHEN payment_status = 'pending' THEN 'failed' ELSE payment_status END,
+                order_status = CASE WHEN payment_status = 'pending' AND order_status = 'placed' THEN 'cancelled' ELSE order_status END,
+                cancelled_at = CASE WHEN payment_status = 'pending' AND order_status = 'placed' THEN COALESCE(cancelled_at, NOW()) ELSE cancelled_at END,
                 notes = CASE
                   WHEN $2::text IS NOT NULL AND $2::text <> '' THEN
                     COALESCE(notes || E'\n', '') || 'Razorpay payment failed: ' || $2::text
@@ -998,24 +1043,13 @@ ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: 
                 END,
                 updated_at = NOW()
               WHERE order_number = $1 AND payment_method = 'razorpay'
-              RETURNING id, user_id, customer_email, customer_name, order_number, order_status, subtotal_amount
+              RETURNING id, order_number
               `,
           [effectiveRzpOrderId || queryOrderNumber, cleanReason]
         );
         const failedOrder = failRes.rows[0];
         if (failedOrder) {
           matchedOrderNumber = failedOrder.order_number;
-          void notifyOrderPaymentEvent({
-            userId: failedOrder.user_id,
-            customerEmail: failedOrder.customer_email,
-            customerName: failedOrder.customer_name,
-            orderId: failedOrder.id,
-            orderNumber: failedOrder.order_number,
-            outcome: 'failed',
-            orderStatus: failedOrder.order_status,
-            subtotalAmount: failedOrder.subtotal_amount != null ? Number(failedOrder.subtotal_amount) : null,
-            reason: cleanReason,
-          });
         }
       }
 

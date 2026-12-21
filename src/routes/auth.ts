@@ -372,6 +372,7 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         FROM orders o
         LEFT JOIN order_items oi ON oi.order_id = o.id
         WHERE o.user_id = $1
+          AND NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
         GROUP BY o.id
         ORDER BY o.created_at DESC
         LIMIT 25
@@ -475,8 +476,14 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
       query<{ cnt: string }>(
         `
         SELECT COUNT(*)::text AS cnt
-        FROM customer_notifications
-        WHERE user_id = $1 AND is_read = FALSE
+        FROM customer_notifications cn
+        LEFT JOIN orders o ON o.id = cn.order_id
+        WHERE cn.user_id = $1
+          AND cn.is_read = FALSE
+          AND (
+            o.id IS NULL
+            OR NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
+          )
         `,
         [user.id]
       ).catch(() => ({ rows: [{ cnt: '0' }] })),
@@ -715,6 +722,17 @@ authRouter.get('/orders/:orderNumber', requireAuth, async (req: Request, res: Re
 
     if (req.authUser!.role !== 'admin' && order.user_id !== req.authUser!.id) {
       res.status(403).json({ error: 'You do not have permission to view this order.' });
+      return;
+    }
+
+    if (
+      req.authUser!.role !== 'admin' &&
+      order.payment_method === 'razorpay' &&
+      (order.payment_status === 'pending' ||
+        order.payment_status === 'failed' ||
+        order.payment_status === 'cancelled')
+    ) {
+      res.status(404).json({ error: 'Order not found.' });
       return;
     }
 
@@ -1121,10 +1139,16 @@ authRouter.get('/notifications', requireAuth, async (req: Request, res: Response
         created_at: string;
       }>(
         `
-        SELECT id::text, order_id, order_number, event_type, title, message, is_read, read_at, created_at
-        FROM customer_notifications
-        WHERE user_id = $1
-        ORDER BY created_at DESC, id DESC
+        SELECT cn.id::text, cn.order_id, cn.order_number, cn.event_type, cn.title, cn.message,
+               cn.is_read, cn.read_at, cn.created_at
+        FROM customer_notifications cn
+        LEFT JOIN orders o ON o.id = cn.order_id
+        WHERE cn.user_id = $1
+          AND (
+            o.id IS NULL
+            OR NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
+          )
+        ORDER BY cn.created_at DESC, cn.id DESC
         LIMIT 50
         `,
         [userId]
@@ -1132,8 +1156,14 @@ authRouter.get('/notifications', requireAuth, async (req: Request, res: Response
       query<{ cnt: string }>(
         `
         SELECT COUNT(*)::text AS cnt
-        FROM customer_notifications
-        WHERE user_id = $1 AND is_read = FALSE
+        FROM customer_notifications cn
+        LEFT JOIN orders o ON o.id = cn.order_id
+        WHERE cn.user_id = $1
+          AND cn.is_read = FALSE
+          AND (
+            o.id IS NULL
+            OR NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
+          )
         `,
         [userId]
       ),
