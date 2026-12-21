@@ -7,8 +7,8 @@ import { env } from '../config/env';
 import { getPool } from '../db/pool';
 import { getSessionFromRequest } from '../utils/auth';
 import { normalizeMobile, sanitizeMultiline, sanitizeText } from '../utils/sanitize';
-import { deductInventoryForOrder } from '../services/inventory';
 import { getOrdersPaymentsSettings, getResolvedRazorpayCredentials } from '../services/settings';
+import { notifyOrderCreated, notifyOrderPaymentEvent } from '../services/notifications';
 import { invalidateCatalogueCache } from '../utils/catalogueCache';
 
 export const ordersRouter = Router();
@@ -420,6 +420,17 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
 
     await client.query('COMMIT');
 
+    void notifyOrderCreated({
+      userId: session?.userId ?? null,
+      customerEmail: data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
+      customerName: sanitizeText(data.customerName),
+      orderId: createdOrder.id,
+      orderNumber: createdOrder.order_number,
+      paymentMethod: data.paymentMethod,
+      paymentStatus,
+      subtotalAmount: computedSubtotal,
+    });
+
     res.status(201).json({
       success: true,
       order: {
@@ -557,6 +568,17 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
 
     await client.query('COMMIT');
 
+    void notifyOrderCreated({
+      userId: session?.userId ?? null,
+      customerEmail: data.customerEmail ? sanitizeText(data.customerEmail).toLowerCase() : null,
+      customerName: sanitizeText(data.customerName),
+      orderId: createdOrder.id,
+      orderNumber: createdOrder.order_number,
+      paymentMethod: 'razorpay',
+      paymentStatus: 'pending',
+      subtotalAmount: computedSubtotal,
+    });
+
     res.status(201).json({
       success: true,
       keyId: rzpCreds.keyId,
@@ -606,6 +628,9 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
   try {
     const existingRes = await pool.query<{
       id: number;
+      user_id: number | null;
+      customer_email: string | null;
+      customer_name: string;
       order_number: string;
       payment_status: string;
       order_status: string;
@@ -614,7 +639,7 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
       razorpay_payment_id: string | null;
     }>(
       `
-      SELECT id, order_number, payment_status, order_status, subtotal_amount, razorpay_order_id, razorpay_payment_id
+      SELECT id, user_id, customer_email, customer_name, order_number, payment_status, order_status, subtotal_amount, razorpay_order_id, razorpay_payment_id
       FROM orders
       WHERE order_number = $1 AND razorpay_order_id = $2
       LIMIT 1
@@ -673,6 +698,17 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
         `,
         [existing.id]
       );
+      void notifyOrderPaymentEvent({
+        userId: existing.user_id,
+        customerEmail: existing.customer_email,
+        customerName: existing.customer_name,
+        orderId: existing.id,
+        orderNumber: existing.order_number,
+        outcome: 'failed',
+        orderStatus: existing.order_status,
+        subtotalAmount: existing.subtotal_amount != null ? Number(existing.subtotal_amount) : null,
+        reason: 'Payment signature verification failed.',
+      });
       res.status(400).json({ error: 'Payment signature verification failed. Please contact support if amount was debited.' });
       return;
     }
@@ -715,11 +751,18 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
         [sanitizeText(razorpay_payment_id), sanitizeText(razorpay_signature), existing.id]
       );
       updated = updRes.rows[0];
-      await deductInventoryForOrder(client, existing.id, {
-        reasonPrefix: 'Razorpay payment verified',
-      });
       await client.query('COMMIT');
       invalidateCatalogueCache();
+      void notifyOrderPaymentEvent({
+        userId: existing.user_id,
+        customerEmail: existing.customer_email,
+        customerName: existing.customer_name,
+        orderId: updated.id,
+        orderNumber: updated.order_number,
+        outcome: 'paid',
+        orderStatus: updated.order_status,
+        subtotalAmount: updated.subtotal_amount != null ? Number(updated.subtotal_amount) : null,
+      });
     } catch (txErr) {
       await client.query('ROLLBACK');
       throw txErr;
@@ -759,7 +802,15 @@ ordersRouter.post('/razorpay/failure', orderLimiter, async (req: Request, res: R
   const pool = getPool();
   try {
     const cleanReason = reason ? sanitizeMultiline(reason) : null;
-    await pool.query(
+    const failRes = await pool.query<{
+      id: number;
+      user_id: number | null;
+      customer_email: string | null;
+      customer_name: string;
+      order_number: string;
+      order_status: string;
+      subtotal_amount: string | null;
+    }>(
       `
       UPDATE orders
       SET
@@ -771,9 +822,24 @@ ordersRouter.post('/razorpay/failure', orderLimiter, async (req: Request, res: R
         END,
         updated_at = NOW()
       WHERE order_number = $1 AND razorpay_order_id = $2
+      RETURNING id, user_id, customer_email, customer_name, order_number, order_status, subtotal_amount
       `,
       [sanitizeText(orderNumber), sanitizeText(razorpay_order_id), cleanReason]
     );
+    const failedOrder = failRes.rows[0];
+    if (failedOrder) {
+      void notifyOrderPaymentEvent({
+        userId: failedOrder.user_id,
+        customerEmail: failedOrder.customer_email,
+        customerName: failedOrder.customer_name,
+        orderId: failedOrder.id,
+        orderNumber: failedOrder.order_number,
+        outcome: 'failed',
+        orderStatus: failedOrder.order_status,
+        subtotalAmount: failedOrder.subtotal_amount != null ? Number(failedOrder.subtotal_amount) : null,
+        reason: cleanReason,
+      });
+    }
 
     res.json({ success: true });
   } catch (err) {

@@ -291,7 +291,7 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
       return;
     }
 
-    const [ordersRes, b2bRes, enquiriesRes, addressesRes] = await Promise.all([
+    const [ordersRes, b2bRes, enquiriesRes, addressesRes, unreadNotifRes] = await Promise.all([
       query<{
         id: number;
         order_number: string;
@@ -303,6 +303,12 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         shipping_address: string;
         city_area: string;
         pincode: string;
+        courier_name: string | null;
+        tracking_number: string | null;
+        dispatch_notes: string | null;
+        confirmed_at: string | null;
+        dispatched_at: string | null;
+        delivered_at: string | null;
         created_at: string;
         item_count: string;
         items_preview: Array<{
@@ -320,7 +326,9 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         `
         SELECT
           o.id, o.order_number, o.payment_method, o.payment_status, o.order_status,
-          o.subtotal_amount, o.currency, o.shipping_address, o.city_area, o.pincode, o.created_at,
+          o.subtotal_amount, o.currency, o.shipping_address, o.city_area, o.pincode,
+          o.courier_name, o.tracking_number, o.dispatch_notes,
+          o.confirmed_at, o.dispatched_at, o.delivered_at, o.created_at,
           COALESCE(SUM(oi.quantity), 0)::text AS item_count,
           COALESCE(
             (
@@ -456,6 +464,14 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         `,
         [user.id]
       ),
+      query<{ cnt: string }>(
+        `
+        SELECT COUNT(*)::text AS cnt
+        FROM customer_notifications
+        WHERE user_id = $1 AND is_read = FALSE
+        `,
+        [user.id]
+      ).catch(() => ({ rows: [{ cnt: '0' }] })),
     ]);
 
     res.json({
@@ -484,6 +500,12 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         shippingAddress: o.shipping_address,
         cityArea: o.city_area,
         pincode: o.pincode,
+        courierName: o.courier_name,
+        trackingNumber: o.tracking_number,
+        dispatchNotes: o.dispatch_notes,
+        confirmedAt: o.confirmed_at,
+        dispatchedAt: o.dispatched_at,
+        deliveredAt: o.delivered_at,
         itemCount: Number(o.item_count || 0),
         itemsPreview: Array.isArray(o.items_preview)
           ? o.items_preview.map((it) => ({
@@ -521,6 +543,7 @@ authRouter.get('/me', async (req: Request, res: Response, next: NextFunction) =>
         message: e.message,
         createdAt: e.created_at,
       })),
+      unreadNotificationsCount: Number(unreadNotifRes.rows[0]?.cnt || 0),
     });
   } catch (err) {
     next(err);
@@ -1068,6 +1091,104 @@ authRouter.delete('/addresses/:id', requireAuth, async (req: Request, res: Respo
       return;
     }
     res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/auth/notifications — customer's order/payment/tracking notifications
+authRouter.get('/notifications', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const userId = req.authUser!.id;
+    const [listRes, countRes] = await Promise.all([
+      query<{
+        id: string;
+        order_id: number | null;
+        order_number: string | null;
+        event_type: string;
+        title: string;
+        message: string;
+        is_read: boolean;
+        read_at: string | null;
+        created_at: string;
+      }>(
+        `
+        SELECT id::text, order_id, order_number, event_type, title, message, is_read, read_at, created_at
+        FROM customer_notifications
+        WHERE user_id = $1
+        ORDER BY created_at DESC, id DESC
+        LIMIT 50
+        `,
+        [userId]
+      ),
+      query<{ cnt: string }>(
+        `
+        SELECT COUNT(*)::text AS cnt
+        FROM customer_notifications
+        WHERE user_id = $1 AND is_read = FALSE
+        `,
+        [userId]
+      ),
+    ]);
+
+    res.json({
+      items: listRes.rows.map((n) => ({
+        id: Number(n.id),
+        orderId: n.order_id,
+        orderNumber: n.order_number,
+        eventType: n.event_type,
+        title: n.title,
+        message: n.message,
+        isRead: n.is_read,
+        readAt: n.read_at,
+        createdAt: n.created_at,
+      })),
+      unreadCount: Number(countRes.rows[0]?.cnt || 0),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/auth/notifications/:id/read — mark single notification as read
+authRouter.patch('/notifications/:id/read', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid notification ID.' });
+      return;
+    }
+    const upd = await query<{ id: string }>(
+      `
+      UPDATE customer_notifications
+      SET is_read = TRUE, read_at = COALESCE(read_at, NOW())
+      WHERE id = $1 AND user_id = $2
+      RETURNING id::text
+      `,
+      [id, req.authUser!.id]
+    );
+    if (!upd.rows[0]) {
+      res.status(404).json({ error: 'Notification not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/auth/notifications/read-all — mark all unread notifications as read
+authRouter.post('/notifications/read-all', requireAuth, async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    await query(
+      `
+      UPDATE customer_notifications
+      SET is_read = TRUE, read_at = COALESCE(read_at, NOW())
+      WHERE user_id = $1 AND is_read = FALSE
+      `,
+      [req.authUser!.id]
+    );
+    res.json({ success: true });
   } catch (err) {
     next(err);
   }

@@ -12,6 +12,7 @@ import { ordersRouter } from './routes/orders';
 import { b2bRouter } from './routes/b2b';
 import { sitemapRouter, llmsRouter } from './routes/sitemap';
 import { adminRouter } from './routes/admin';
+import { bannersRouter } from './routes/banners';
 
 export function createApp() {
   const app = express();
@@ -48,9 +49,10 @@ export function createApp() {
     })
   );
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '5mb' }));
 
   app.use('/api/health', healthRouter);
+  app.use('/api/banners', bannersRouter);
   app.use('/api/products', productsRouter);
   app.use('/api/categories', categoriesRouter);
   app.use('/api/brands', brandsRouter);

@@ -92,7 +92,6 @@ export const shippingDeliverySchema = z.object({
 export const notificationsSchema = z.object({
   adminOrderAlertsEnabled: z.boolean().default(true),
   adminEnquiryAlertsEnabled: z.boolean().default(true),
-  lowStockAlertsEnabled: z.boolean().default(true),
   adminAlertEmail: optionalEmailSchema,
   customerOrderStatusUpdatesEnabled: z.boolean().default(false),
   smtpEnabled: z.boolean().default(false),
@@ -213,7 +212,6 @@ export const DEFAULT_SETTINGS: AllSettingsData = {
   notifications: {
     adminOrderAlertsEnabled: true,
     adminEnquiryAlertsEnabled: true,
-    lowStockAlertsEnabled: true,
     adminAlertEmail: '',
     customerOrderStatusUpdatesEnabled: false,
     smtpEnabled: false,

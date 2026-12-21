@@ -6,12 +6,7 @@ import { requireAdmin } from '../middleware/auth';
 import { sanitizeMultiline, sanitizeText, slugify } from '../utils/sanitize';
 import { invalidateCatalogueCache } from '../utils/catalogueCache';
 import { generateSeoAeoGeoForAllProducts } from '../utils/seoGenerator';
-import {
-  applyInventoryAdjustment,
-  deductInventoryForOrder,
-  InventoryError,
-  restoreInventoryForOrder,
-} from '../services/inventory';
+import { adminAnalyticsRouter } from './adminAnalytics';
 import {
   clearRazorpayCredentials,
   getAllSiteSettings,
@@ -24,9 +19,16 @@ import {
   validateAndSanitizeSection,
 } from '../services/settings';
 import { sendSmtpTestEmail } from '../services/mailer';
+import { notifyOrderAdminChanges, type OrderSnapshotForNotify } from '../services/notifications';
+import {
+  getHomepageBanners,
+  heroBannersPayloadSchema,
+  saveHomepageBanners,
+} from '../services/banners';
 
 export const adminRouter = Router();
 adminRouter.use(requireAdmin);
+adminRouter.use('/analytics', adminAnalyticsRouter);
 adminRouter.use((req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
     res.on('finish', () => {
@@ -249,7 +251,7 @@ async function replaceProductVariants(
           JSON.stringify(cleanAttrs),
           v.unitPrice ?? null,
           v.availabilityStatus || 'in_stock',
-          v.stockQuantity ?? null,
+          v.stockQuantity ?? 0,
           isDefault,
           v.isActive ?? true,
           order,
@@ -273,7 +275,7 @@ async function replaceProductVariants(
           JSON.stringify(cleanAttrs),
           v.unitPrice ?? null,
           v.availabilityStatus || 'in_stock',
-          v.stockQuantity ?? null,
+          v.stockQuantity ?? 0,
           isDefault,
           v.isActive ?? true,
           order,
@@ -304,6 +306,7 @@ adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunct
         total_brands: string;
         total_orders: string;
         pending_orders: string;
+        total_revenue: string;
         total_enquiries: string;
         new_enquiries: string;
         total_b2b: string;
@@ -320,6 +323,7 @@ adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunct
           (SELECT COUNT(*) FROM brands)::text AS total_brands,
           (SELECT COUNT(*) FROM orders)::text AS total_orders,
           (SELECT COUNT(*) FROM orders WHERE order_status IN ('placed', 'confirmed'))::text AS pending_orders,
+          (SELECT COALESCE(SUM(subtotal_amount), 0) FROM orders WHERE order_status <> 'cancelled')::text AS total_revenue,
           (SELECT COUNT(*) FROM enquiries)::text AS total_enquiries,
           (SELECT COUNT(*) FROM enquiries WHERE status = 'new')::text AS new_enquiries,
           (SELECT COUNT(*) FROM b2b_service_requests)::text AS total_b2b,
@@ -480,6 +484,7 @@ adminRouter.get('/overview', async (req: Request, res: Response, next: NextFunct
         totalBrands: Number(c.total_brands),
         totalOrders: Number(c.total_orders),
         pendingOrders: Number(c.pending_orders),
+        totalRevenue: Number(c.total_revenue),
         totalEnquiries: Number(c.total_enquiries),
         newEnquiries: Number(c.new_enquiries),
         totalB2b: Number(c.total_b2b),
@@ -552,7 +557,7 @@ adminRouter.get('/products', async (req: Request, res: Response, next: NextFunct
       params.push(`%${q}%`);
       const idx = params.length;
       conditions.push(
-        `(p.name ILIKE $${idx} OR p.slug ILIKE $${idx} OR p.sku ILIKE $${idx} OR p.model_number ILIKE $${idx})`
+        `(p.product_code ILIKE $${idx} OR p.name ILIKE $${idx} OR p.slug ILIKE $${idx} OR p.sku ILIKE $${idx} OR p.model_number ILIKE $${idx})`
       );
     }
     if (categoryId > 0) {
@@ -579,6 +584,7 @@ adminRouter.get('/products', async (req: Request, res: Response, next: NextFunct
 
     const rowsRes = await query<{
       id: number;
+      product_code: string | null;
       name: string;
       slug: string;
       sku: string | null;
@@ -599,7 +605,7 @@ adminRouter.get('/products', async (req: Request, res: Response, next: NextFunct
     }>(
       `
       SELECT
-        p.id, p.name, p.slug, p.sku, p.model_number, p.unit_price,
+        p.id, p.product_code, p.name, p.slug, p.sku, p.model_number, p.unit_price,
         p.availability_status, p.is_featured, p.is_active, p.is_sample, p.updated_at,
         c.id AS category_id, c.name AS category_name,
         b.id AS brand_id, b.name AS brand_name,
@@ -626,6 +632,7 @@ adminRouter.get('/products', async (req: Request, res: Response, next: NextFunct
     res.json({
       items: rowsRes.rows.map((r) => ({
         id: r.id,
+        productCode: r.product_code,
         name: r.name,
         slug: r.slug,
         sku: r.sku,
@@ -666,6 +673,7 @@ adminRouter.get('/products/:id', async (req: Request, res: Response, next: NextF
     const [prodRes, imagesRes, specsRes, variantsRes] = await Promise.all([
       query<{
         id: number;
+        product_code: string | null;
         name: string;
         slug: string;
         sku: string | null;
@@ -744,6 +752,7 @@ adminRouter.get('/products/:id', async (req: Request, res: Response, next: NextF
     res.json({
       product: {
         id: p.id,
+        productCode: p.product_code,
         name: p.name,
         slug: p.slug,
         sku: p.sku,
@@ -849,7 +858,7 @@ adminRouter.post('/products', async (req: Request, res: Response, next: NextFunc
   try {
     await client.query('BEGIN');
 
-    const insertRes = await client.query<{ id: number; slug: string }>(
+    const insertRes = await client.query<{ id: number; slug: string; product_code: string }>(
       `
       INSERT INTO products (
         name, slug, sku, model_number, category_id, brand_id,
@@ -860,7 +869,7 @@ adminRouter.post('/products', async (req: Request, res: Response, next: NextFunc
         geo_summary, geo_regions, geo_key_facts
       )
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, FALSE, $16, $17, $18::jsonb, $19, $20, $21::jsonb)
-      RETURNING id, slug
+      RETURNING id, slug, product_code
       `,
       [
         cleanName,
@@ -907,6 +916,7 @@ adminRouter.post('/products', async (req: Request, res: Response, next: NextFunc
     res.status(201).json({
       success: true,
       id: productId,
+      productCode: insertRes.rows[0].product_code,
       slug: insertRes.rows[0].slug,
       message: 'Product created successfully.',
     });
@@ -1338,7 +1348,7 @@ adminRouter.post('/products/:productId/variants', async (req: Request, res: Resp
         JSON.stringify(cleanAttrs),
         d.unitPrice ?? null,
         d.availabilityStatus,
-        d.stockQuantity ?? null,
+        d.stockQuantity ?? 0,
         d.isDefault,
         d.isActive,
         d.displayOrder,
@@ -1414,7 +1424,7 @@ adminRouter.patch('/variants/:id', async (req: Request, res: Response, next: Nex
         JSON.stringify(cleanAttrs),
         d.unitPrice ?? null,
         d.availabilityStatus,
-        d.stockQuantity ?? null,
+        d.stockQuantity ?? 0,
         d.isDefault,
         d.isActive,
         d.displayOrder,
@@ -2086,6 +2096,22 @@ adminRouter.patch('/orders/:id', async (req: Request, res: Response, next: NextF
     try {
       await client.query('BEGIN');
 
+      const prevRes = await client.query<OrderSnapshotForNotify>(
+        `SELECT id, user_id, customer_email, customer_name, order_number,
+                order_status, payment_status, courier_name, tracking_number,
+                dispatch_notes, subtotal_amount
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [id]
+      );
+      const prevRow = prevRes.rows[0];
+      if (!prevRow) {
+        await client.query('ROLLBACK');
+        res.status(404).json({ error: 'Order not found.' });
+        return;
+      }
+
       vals.push(id);
       const upd = await client.query<{
         id: number;
@@ -2113,39 +2139,19 @@ adminRouter.patch('/orders/:id', async (req: Request, res: Response, next: NextF
         return;
       }
 
-      let inventoryAction: { type: 'deducted' | 'restored' | 'none'; count: number } = {
-        type: 'none',
-        count: 0,
-      };
-
-      if (
-        d.orderStatus === 'confirmed' ||
-        d.orderStatus === 'dispatched' ||
-        d.orderStatus === 'delivered'
-      ) {
-        const ded = await deductInventoryForOrder(client, row.id, {
-          adminUserId: req.authUser?.id ?? null,
-          reasonPrefix: `Order marked ${d.orderStatus}`,
-        });
-        if (!ded.skipped && ded.deductedItems > 0) {
-          inventoryAction = { type: 'deducted', count: ded.deductedItems };
-        }
-      } else if (d.orderStatus === 'cancelled') {
-        const rest = await restoreInventoryForOrder(client, row.id, {
-          adminUserId: req.authUser?.id ?? null,
-          reasonPrefix: 'Order cancelled — stock restored',
-        });
-        if (!rest.skipped && rest.restoredItems > 0) {
-          inventoryAction = { type: 'restored', count: rest.restoredItems };
-        }
-      }
-
       await client.query('COMMIT');
+
+      void notifyOrderAdminChanges(prevRow, {
+        order_status: row.order_status,
+        payment_status: row.payment_status,
+        courier_name: row.courier_name,
+        tracking_number: row.tracking_number,
+        dispatch_notes: row.dispatch_notes,
+      });
 
       res.json({
         success: true,
         id: row.id,
-        inventoryAction,
         order: {
           orderStatus: row.order_status,
           paymentStatus: row.payment_status,
@@ -3068,471 +3074,6 @@ adminRouter.patch('/users/:id', async (req: Request, res: Response, next: NextFu
   }
 });
 
-// ==================== INVENTORY MANAGEMENT ====================
-
-const TRACKED_INVENTORY_CTE = `
-  WITH tracked_inventory AS (
-    SELECT
-      ('p-' || p.id::text) AS item_key,
-      'product'::text AS item_type,
-      p.id AS product_id,
-      NULL::integer AS variant_id,
-      p.name AS product_name,
-      p.slug AS product_slug,
-      NULL::text AS variant_name,
-      COALESCE(p.sku, '') AS sku,
-      p.category_id,
-      c.name AS category_name,
-      b.name AS brand_name,
-      p.unit_price,
-      p.stock_quantity,
-      p.low_stock_threshold,
-      p.availability_status,
-      p.updated_at,
-      pi.image_url AS product_image_url,
-      CASE
-        WHEN p.stock_quantity <= 0 THEN 'out_of_stock'
-        WHEN p.stock_quantity <= p.low_stock_threshold THEN 'low_stock'
-        ELSE 'in_stock'
-      END AS stock_status
-    FROM products p
-    JOIN categories c ON c.id = p.category_id
-    JOIN brands b ON b.id = p.brand_id
-    LEFT JOIN LATERAL (
-      SELECT image_url
-      FROM product_images
-      WHERE product_id = p.id
-      ORDER BY is_primary DESC, display_order ASC, id ASC
-      LIMIT 1
-    ) pi ON TRUE
-    WHERE p.is_active = TRUE
-      AND NOT EXISTS (
-        SELECT 1 FROM product_variants pv0
-        WHERE pv0.product_id = p.id AND pv0.is_active = TRUE
-      )
-
-    UNION ALL
-
-    SELECT
-      ('v-' || pv.id::text) AS item_key,
-      'variant'::text AS item_type,
-      p.id AS product_id,
-      pv.id AS variant_id,
-      p.name AS product_name,
-      p.slug AS product_slug,
-      COALESCE(
-        NULLIF(TRIM(pv.variant_name), ''),
-        NULLIF(
-          (SELECT STRING_AGG(kv.key || ': ' || kv.value, ' • ')
-           FROM jsonb_each_text(pv.attributes) AS kv(key, value)),
-          ''
-        ),
-        pv.sku,
-        'Variant #' || pv.id::text
-      ) AS variant_name,
-      COALESCE(pv.sku, p.sku, '') AS sku,
-      p.category_id,
-      c.name AS category_name,
-      b.name AS brand_name,
-      COALESCE(pv.unit_price, p.unit_price) AS unit_price,
-      pv.stock_quantity,
-      pv.low_stock_threshold,
-      pv.availability_status,
-      pv.updated_at,
-      pi.image_url AS product_image_url,
-      CASE
-        WHEN pv.stock_quantity <= 0 THEN 'out_of_stock'
-        WHEN pv.stock_quantity <= pv.low_stock_threshold THEN 'low_stock'
-        ELSE 'in_stock'
-      END AS stock_status
-    FROM product_variants pv
-    JOIN products p ON p.id = pv.product_id
-    JOIN categories c ON c.id = p.category_id
-    JOIN brands b ON b.id = p.brand_id
-    LEFT JOIN LATERAL (
-      SELECT image_url
-      FROM product_images
-      WHERE product_id = p.id
-      ORDER BY is_primary DESC, display_order ASC, id ASC
-      LIMIT 1
-    ) pi ON TRUE
-    WHERE p.is_active = TRUE AND pv.is_active = TRUE
-  )
-`;
-
-adminRouter.get('/inventory/summary', async (_req: Request, res: Response, next: NextFunction) => {
-  try {
-    const sumRes = await query<{
-      total_items: string;
-      in_stock_count: string;
-      low_stock_count: string;
-      out_of_stock_count: string;
-      total_units: string;
-    }>(
-      `
-      ${TRACKED_INVENTORY_CTE}
-      SELECT
-        COUNT(*)::text AS total_items,
-        COUNT(*) FILTER (WHERE stock_status = 'in_stock')::text AS in_stock_count,
-        COUNT(*) FILTER (WHERE stock_status = 'low_stock')::text AS low_stock_count,
-        COUNT(*) FILTER (WHERE stock_status = 'out_of_stock')::text AS out_of_stock_count,
-        COALESCE(SUM(stock_quantity), 0)::text AS total_units
-      FROM tracked_inventory
-      `
-    );
-
-    const row = sumRes.rows[0];
-    res.json({
-      summary: {
-        totalTrackedItems: Number(row?.total_items || 0),
-        inStockItems: Number(row?.in_stock_count || 0),
-        lowStockItems: Number(row?.low_stock_count || 0),
-        outOfStockItems: Number(row?.out_of_stock_count || 0),
-        totalUnits: Number(row?.total_units || 0),
-      },
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-adminRouter.get('/inventory', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
-    const stockStatus = typeof req.query.stockStatus === 'string' ? req.query.stockStatus : 'all';
-    const categoryId = Number(req.query.categoryId || 0);
-    const sortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy : 'updated_at';
-    const sortDir = String(req.query.sortDir || 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
-    const page = Math.max(1, Number(req.query.page || 1) || 1);
-    const limit = Math.min(100, Math.max(10, Number(req.query.limit || 25) || 25));
-    const offset = (page - 1) * limit;
-
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-
-    if (q) {
-      params.push(`%${q}%`);
-      const idx = params.length;
-      conditions.push(
-        `(product_name ILIKE $${idx} OR COALESCE(variant_name, '') ILIKE $${idx} OR sku ILIKE $${idx} OR brand_name ILIKE $${idx})`
-      );
-    }
-
-    if (stockStatus === 'in_stock' || stockStatus === 'low_stock' || stockStatus === 'out_of_stock') {
-      params.push(stockStatus);
-      conditions.push(`stock_status = $${params.length}`);
-    }
-
-    if (Number.isInteger(categoryId) && categoryId > 0) {
-      params.push(categoryId);
-      conditions.push(`category_id = $${params.length}`);
-    }
-
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-    const sortColumnMap: Record<string, string> = {
-      updated_at: 'updated_at',
-      name: 'product_name',
-      quantity: 'stock_quantity',
-      sku: 'sku',
-      threshold: 'low_stock_threshold',
-    };
-    const orderCol = sortColumnMap[sortBy] || 'updated_at';
-
-    const countRes = await query<{ total: string }>(
-      `${TRACKED_INVENTORY_CTE} SELECT COUNT(*)::text AS total FROM tracked_inventory ${where}`,
-      params
-    );
-    const total = Number(countRes.rows[0]?.total || 0);
-
-    const dataParams = [...params, limit, offset];
-    const itemsRes = await query<{
-      item_key: string;
-      item_type: 'product' | 'variant';
-      product_id: number;
-      variant_id: number | null;
-      product_name: string;
-      product_slug: string;
-      variant_name: string | null;
-      sku: string;
-      category_id: number;
-      category_name: string;
-      brand_name: string;
-      unit_price: string | null;
-      stock_quantity: number;
-      low_stock_threshold: number;
-      availability_status: string;
-      stock_status: 'in_stock' | 'low_stock' | 'out_of_stock';
-      product_image_url: string | null;
-      updated_at: string;
-    }>(
-      `
-      ${TRACKED_INVENTORY_CTE}
-      SELECT *
-      FROM tracked_inventory
-      ${where}
-      ORDER BY ${orderCol} ${sortDir}, product_id ASC, variant_id ASC NULLS FIRST
-      LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}
-      `,
-      dataParams
-    );
-
-    res.json({
-      items: itemsRes.rows.map((r) => ({
-        itemKey: r.item_key,
-        itemType: r.item_type,
-        productId: r.product_id,
-        variantId: r.variant_id,
-        productName: r.product_name,
-        productSlug: r.product_slug,
-        variantName: r.variant_name,
-        sku: r.sku || null,
-        categoryId: r.category_id,
-        categoryName: r.category_name,
-        brandName: r.brand_name,
-        unitPrice: r.unit_price != null ? Number(r.unit_price) : null,
-        stockQuantity: Number(r.stock_quantity || 0),
-        lowStockThreshold: Number(r.low_stock_threshold ?? 5),
-        availabilityStatus: r.availability_status,
-        stockStatus: r.stock_status,
-        productImageUrl: r.product_image_url,
-        updatedAt: r.updated_at,
-      })),
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.max(1, Math.ceil(total / limit)),
-      },
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-const inventoryAdjustSchema = z.object({
-  productId: z.number().int().positive(),
-  variantId: z.number().int().positive().nullable().optional(),
-  operation: z.enum(['receive', 'reduce', 'adjustment']),
-  quantity: z.number().int().min(0).max(1_000_000),
-  reason: z.string().trim().min(3, 'Please enter a reason (min 3 characters).').max(300),
-  lowStockThreshold: z.number().int().min(0).max(100_000).nullable().optional(),
-  idempotencyKey: z.string().trim().min(4).max(120).optional(),
-});
-
-adminRouter.post('/inventory/adjust', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsed = inventoryAdjustSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Invalid stock adjustment request.',
-      });
-      return;
-    }
-
-    const d = parsed.data;
-    const result = await applyInventoryAdjustment({
-      productId: d.productId,
-      variantId: d.variantId ?? null,
-      operation: d.operation,
-      quantity: d.quantity,
-      reason: d.reason,
-      lowStockThreshold: d.lowStockThreshold,
-      adminUserId: req.authUser!.id,
-      idempotencyKey: d.idempotencyKey ?? null,
-    });
-
-    res.status(result.duplicate ? 200 : 201).json({
-      success: true,
-      movement: result,
-      message: result.duplicate
-        ? 'Duplicate request ignored — stock already updated.'
-        : `Inventory updated: ${result.previousQuantity} → ${result.newQuantity}.`,
-    });
-  } catch (err) {
-    if (err instanceof InventoryError) {
-      res.status(err.statusCode).json({ error: err.message });
-      return;
-    }
-    next(err);
-  }
-});
-
-const inventoryThresholdSchema = z.object({
-  productId: z.number().int().positive(),
-  variantId: z.number().int().positive().nullable().optional(),
-  lowStockThreshold: z.number().int().min(0).max(100_000),
-});
-
-adminRouter.patch('/inventory/threshold', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const parsed = inventoryThresholdSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({
-        error: parsed.error.issues[0]?.message || 'Invalid low-stock threshold.',
-      });
-      return;
-    }
-    const { productId, variantId, lowStockThreshold } = parsed.data;
-    if (variantId) {
-      const upd = await query<{ id: number }>(
-        `UPDATE product_variants
-         SET low_stock_threshold = $1, updated_at = NOW()
-         WHERE id = $2 AND product_id = $3
-         RETURNING id`,
-        [lowStockThreshold, variantId, productId]
-      );
-      if (!upd.rows[0]) {
-        res.status(404).json({ error: 'Product variant not found.' });
-        return;
-      }
-    } else {
-      const upd = await query<{ id: number }>(
-        `UPDATE products
-         SET low_stock_threshold = $1, updated_at = NOW()
-         WHERE id = $2
-         RETURNING id`,
-        [lowStockThreshold, productId]
-      );
-      if (!upd.rows[0]) {
-        res.status(404).json({ error: 'Product not found.' });
-        return;
-      }
-    }
-
-    res.json({ success: true, lowStockThreshold });
-  } catch (err) {
-    next(err);
-  }
-});
-
-adminRouter.get('/inventory/movements', async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const productId = Number(req.query.productId || 0);
-    const variantId = req.query.variantId !== undefined && req.query.variantId !== ''
-      ? Number(req.query.variantId)
-      : null;
-    const movementType = typeof req.query.movementType === 'string' ? req.query.movementType : '';
-    const page = Math.max(1, Number(req.query.page || 1) || 1);
-    const limit = Math.min(100, Math.max(10, Number(req.query.limit || 25) || 25));
-    const offset = (page - 1) * limit;
-
-    const conditions: string[] = [];
-    const params: unknown[] = [];
-
-    if (Number.isInteger(productId) && productId > 0) {
-      params.push(productId);
-      conditions.push(`im.product_id = $${params.length}`);
-    }
-    if (variantId !== null && Number.isInteger(variantId) && variantId > 0) {
-      params.push(variantId);
-      conditions.push(`im.variant_id = $${params.length}`);
-    } else if (req.query.variantId === 'null') {
-      conditions.push('im.variant_id IS NULL');
-    }
-    if (
-      movementType &&
-      ['receive', 'reduce', 'adjustment', 'order_deduct', 'order_restore'].includes(movementType)
-    ) {
-      params.push(movementType);
-      conditions.push(`im.movement_type = $${params.length}`);
-    }
-
-    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-
-    const countRes = await query<{ total: string }>(
-      `SELECT COUNT(*)::text AS total FROM inventory_movements im ${where}`,
-      params
-    );
-    const total = Number(countRes.rows[0]?.total || 0);
-
-    const dataParams = [...params, limit, offset];
-    const movRes = await query<{
-      id: number;
-      product_id: number;
-      variant_id: number | null;
-      product_name: string;
-      product_slug: string;
-      variant_name: string | null;
-      sku: string | null;
-      movement_type: string;
-      quantity_change: number;
-      previous_quantity: number;
-      new_quantity: number;
-      reason: string;
-      order_id: number | null;
-      order_number: string | null;
-      admin_user_id: number | null;
-      admin_name: string | null;
-      admin_email: string | null;
-      created_at: string;
-    }>(
-      `
-      SELECT
-        im.id,
-        im.product_id,
-        im.variant_id,
-        p.name AS product_name,
-        p.slug AS product_slug,
-        pv.variant_name,
-        COALESCE(pv.sku, p.sku) AS sku,
-        im.movement_type,
-        im.quantity_change,
-        im.previous_quantity,
-        im.new_quantity,
-        im.reason,
-        im.order_id,
-        o.order_number,
-        im.admin_user_id,
-        u.full_name AS admin_name,
-        u.email AS admin_email,
-        im.created_at
-      FROM inventory_movements im
-      JOIN products p ON p.id = im.product_id
-      LEFT JOIN product_variants pv ON pv.id = im.variant_id
-      LEFT JOIN orders o ON o.id = im.order_id
-      LEFT JOIN users u ON u.id = im.admin_user_id
-      ${where}
-      ORDER BY im.created_at DESC, im.id DESC
-      LIMIT $${dataParams.length - 1} OFFSET $${dataParams.length}
-      `,
-      dataParams
-    );
-
-    res.json({
-      items: movRes.rows.map((m) => ({
-        id: m.id,
-        productId: m.product_id,
-        variantId: m.variant_id,
-        productName: m.product_name,
-        productSlug: m.product_slug,
-        variantName: m.variant_name,
-        sku: m.sku,
-        movementType: m.movement_type,
-        quantityChange: Number(m.quantity_change),
-        previousQuantity: Number(m.previous_quantity),
-        newQuantity: Number(m.new_quantity),
-        reason: m.reason,
-        orderId: m.order_id,
-        orderNumber: m.order_number,
-        adminUserId: m.admin_user_id,
-        adminName: m.admin_name,
-        adminEmail: m.admin_email,
-        createdAt: m.created_at,
-      })),
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.max(1, Math.ceil(total / limit)),
-      },
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-
 // ==================== PERSISTENT ADMIN SETTINGS ====================
 
 adminRouter.get('/settings', async (_req: Request, res: Response, next: NextFunction) => {
@@ -3654,5 +3195,43 @@ adminRouter.post('/settings/test-email', async (req: Request, res: Response) => 
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'SMTP test failed.';
     res.status(400).json({ error: msg });
+  }
+});
+
+// ==================== HOMEPAGE BANNERS ====================
+
+adminRouter.get('/banners', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const data = await getHomepageBanners(false);
+    res.json({ items: data.items, updatedAt: data.updatedAt });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.put('/banners', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = heroBannersPayloadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
+      res.status(400).json({
+        error: firstIssue?.message || 'Invalid banner configuration.',
+      });
+      return;
+    }
+
+    const saved = await saveHomepageBanners(parsed.data.banners, {
+      id: req.authUser!.id,
+      fullName: req.authUser!.fullName,
+      email: req.authUser!.email,
+    });
+    res.json({
+      success: true,
+      items: saved.items,
+      updatedAt: saved.updatedAt,
+      message: 'Homepage banners saved successfully.',
+    });
+  } catch (err) {
+    next(err);
   }
 });
