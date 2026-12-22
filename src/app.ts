@@ -13,6 +13,8 @@ import { b2bRouter } from './routes/b2b';
 import { sitemapRouter, llmsRouter } from './routes/sitemap';
 import { adminRouter } from './routes/admin';
 import { bannersRouter } from './routes/banners';
+import { reviewsRouter } from './routes/reviews';
+import { couponsRouter } from './routes/coupons';
 
 export function createApp() {
   const app = express();
@@ -64,6 +66,8 @@ export function createApp() {
 
   app.use('/api/health', healthRouter);
   app.use('/api/banners', bannersRouter);
+  app.use('/api/reviews', reviewsRouter);
+  app.use('/api/coupons', couponsRouter);
   app.use('/api/products', productsRouter);
   app.use('/api/categories', categoriesRouter);
   app.use('/api/brands', brandsRouter);

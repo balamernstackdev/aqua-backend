@@ -3258,6 +3258,712 @@ adminRouter.put('/settings/:section', async (req: Request, res: Response, next: 
   }
 });
 
+// ==================== PRODUCT REVIEWS & TESTIMONIALS ====================
+
+const adminCreateReviewSchema = z.object({
+  productId: z.number().int().positive(),
+  reviewerName: z.string().trim().min(2).max(120),
+  reviewerLocation: z.string().trim().max(120).nullable().optional().default(null),
+  rating: z.number().int().min(1).max(5),
+  title: z.string().trim().max(160).nullable().optional().default(null),
+  comment: z.string().trim().min(5).max(2000),
+  status: z.enum(['pending', 'approved', 'rejected']).optional().default('approved'),
+  isTestimonial: z.boolean().optional().default(false),
+  isVerifiedPurchase: z.boolean().optional().default(false),
+  adminNote: z.string().trim().max(500).nullable().optional().default(null),
+});
+
+const adminPatchReviewSchema = z.object({
+  reviewerName: z.string().trim().min(2).max(120).optional(),
+  reviewerLocation: z.string().trim().max(120).nullable().optional(),
+  rating: z.number().int().min(1).max(5).optional(),
+  title: z.string().trim().max(160).nullable().optional(),
+  comment: z.string().trim().min(5).max(2000).optional(),
+  status: z.enum(['pending', 'approved', 'rejected']).optional(),
+  isTestimonial: z.boolean().optional(),
+  isVerifiedPurchase: z.boolean().optional(),
+  adminNote: z.string().trim().max(500).nullable().optional(),
+});
+
+adminRouter.get('/reviews', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+    const testimonial = typeof req.query.testimonial === 'string' ? req.query.testimonial.trim() : '';
+    const productId = Number(req.query.productId || 0);
+    const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (status && ['pending', 'approved', 'rejected'].includes(status)) {
+      params.push(status);
+      conditions.push(`r.status = $${params.length}`);
+    }
+    if (testimonial === 'true') {
+      conditions.push(`r.is_testimonial = TRUE`);
+    }
+    if (Number.isInteger(productId) && productId > 0) {
+      params.push(productId);
+      conditions.push(`r.product_id = $${params.length}`);
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const idx = params.length;
+      conditions.push(
+        `(r.reviewer_name ILIKE $${idx} OR COALESCE(r.reviewer_location, '') ILIKE $${idx} OR COALESCE(r.title, '') ILIKE $${idx} OR r.comment ILIKE $${idx} OR p.name ILIKE $${idx})`
+      );
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const [listRes, statsRes] = await Promise.all([
+      query<{
+        id: string;
+        product_id: number;
+        product_name: string;
+        product_slug: string;
+        product_image_url: string | null;
+        reviewer_name: string;
+        reviewer_location: string | null;
+        rating: number;
+        title: string | null;
+        comment: string;
+        status: string;
+        is_testimonial: boolean;
+        is_verified_purchase: boolean;
+        admin_note: string | null;
+        created_at: string;
+      }>(
+        `
+        SELECT
+          r.id::text,
+          r.product_id,
+          p.name AS product_name,
+          p.slug AS product_slug,
+          pi.image_url AS product_image_url,
+          r.reviewer_name,
+          r.reviewer_location,
+          r.rating,
+          r.title,
+          r.comment,
+          r.status,
+          r.is_testimonial,
+          r.is_verified_purchase,
+          r.admin_note,
+          r.created_at
+        FROM product_reviews r
+        INNER JOIN products p ON p.id = r.product_id
+        LEFT JOIN LATERAL (
+          SELECT image_url
+          FROM product_images
+          WHERE product_id = p.id
+          ORDER BY is_primary DESC, display_order ASC, id ASC
+          LIMIT 1
+        ) pi ON TRUE
+        ${where}
+        ORDER BY
+          CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END ASC,
+          r.created_at DESC,
+          r.id DESC
+        LIMIT 200
+        `,
+        params
+      ),
+      query<{
+        total: string;
+        pending: string;
+        approved: string;
+        rejected: string;
+        testimonials: string;
+      }>(
+        `
+        SELECT
+          COUNT(*)::text AS total,
+          COUNT(*) FILTER (WHERE status = 'pending')::text AS pending,
+          COUNT(*) FILTER (WHERE status = 'approved')::text AS approved,
+          COUNT(*) FILTER (WHERE status = 'rejected')::text AS rejected,
+          COUNT(*) FILTER (WHERE is_testimonial = TRUE AND status = 'approved')::text AS testimonials
+        FROM product_reviews
+        `
+      ),
+    ]);
+
+    const s = statsRes.rows[0];
+    res.json({
+      stats: {
+        total: Number(s?.total || 0),
+        pending: Number(s?.pending || 0),
+        approved: Number(s?.approved || 0),
+        rejected: Number(s?.rejected || 0),
+        testimonials: Number(s?.testimonials || 0),
+      },
+      items: listRes.rows.map((r) => ({
+        id: Number(r.id),
+        productId: r.product_id,
+        productName: r.product_name,
+        productSlug: r.product_slug,
+        productImageUrl: r.product_image_url,
+        reviewerName: r.reviewer_name,
+        reviewerLocation: r.reviewer_location,
+        rating: Number(r.rating),
+        title: r.title,
+        comment: r.comment,
+        status: r.status,
+        isTestimonial: r.is_testimonial,
+        isVerifiedPurchase: r.is_verified_purchase,
+        adminNote: r.admin_note,
+        createdAt: r.created_at,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/reviews', async (req: Request, res: Response, next: NextFunction) => {
+  const parsed = adminCreateReviewSchema.safeParse({
+    ...req.body,
+    productId: Number(req.body?.productId),
+    rating: Number(req.body?.rating),
+  });
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid review payload.' });
+    return;
+  }
+
+  const d = parsed.data;
+  try {
+    const prodCheck = await query<{ id: number }>('SELECT id FROM products WHERE id = $1 LIMIT 1', [
+      d.productId,
+    ]);
+    if (!prodCheck.rows[0]) {
+      res.status(404).json({ error: 'Selected product was not found.' });
+      return;
+    }
+
+    const ins = await query<{ id: string }>(
+      `
+      INSERT INTO product_reviews (
+        product_id, reviewer_name, reviewer_location, rating, title, comment,
+        status, is_testimonial, is_verified_purchase, admin_note
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      RETURNING id::text
+      `,
+      [
+        d.productId,
+        sanitizeText(d.reviewerName),
+        d.reviewerLocation ? sanitizeText(d.reviewerLocation) : null,
+        d.rating,
+        d.title ? sanitizeText(d.title) : null,
+        sanitizeMultiline(d.comment),
+        d.status,
+        d.isTestimonial,
+        d.isVerifiedPurchase,
+        d.adminNote ? sanitizeMultiline(d.adminNote) : null,
+      ]
+    );
+
+    res.status(201).json({ success: true, id: Number(ins.rows[0].id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.patch('/reviews/:id', async (req: Request, res: Response, next: NextFunction) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid review ID.' });
+    return;
+  }
+
+  const rawBody = { ...req.body };
+  if (rawBody.rating !== undefined) rawBody.rating = Number(rawBody.rating);
+  const parsed = adminPatchReviewSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid review update payload.' });
+    return;
+  }
+
+  const d = parsed.data;
+  const sets: string[] = ['updated_at = NOW()'];
+  const vals: unknown[] = [];
+
+  if (d.reviewerName !== undefined) {
+    vals.push(sanitizeText(d.reviewerName));
+    sets.push(`reviewer_name = $${vals.length}`);
+  }
+  if (d.reviewerLocation !== undefined) {
+    vals.push(d.reviewerLocation ? sanitizeText(d.reviewerLocation) : null);
+    sets.push(`reviewer_location = $${vals.length}`);
+  }
+  if (d.rating !== undefined) {
+    vals.push(d.rating);
+    sets.push(`rating = $${vals.length}`);
+  }
+  if (d.title !== undefined) {
+    vals.push(d.title ? sanitizeText(d.title) : null);
+    sets.push(`title = $${vals.length}`);
+  }
+  if (d.comment !== undefined) {
+    vals.push(sanitizeMultiline(d.comment));
+    sets.push(`comment = $${vals.length}`);
+  }
+  if (d.status !== undefined) {
+    vals.push(d.status);
+    sets.push(`status = $${vals.length}`);
+  }
+  if (d.isTestimonial !== undefined) {
+    vals.push(d.isTestimonial);
+    sets.push(`is_testimonial = $${vals.length}`);
+  }
+  if (d.isVerifiedPurchase !== undefined) {
+    vals.push(d.isVerifiedPurchase);
+    sets.push(`is_verified_purchase = $${vals.length}`);
+  }
+  if (d.adminNote !== undefined) {
+    vals.push(d.adminNote ? sanitizeMultiline(d.adminNote) : null);
+    sets.push(`admin_note = $${vals.length}`);
+  }
+
+  if (vals.length === 0) {
+    res.status(400).json({ error: 'No fields provided to update.' });
+    return;
+  }
+
+  try {
+    vals.push(id);
+    const upd = await query<{ id: string }>(
+      `UPDATE product_reviews SET ${sets.join(', ')} WHERE id = $${vals.length} RETURNING id::text`,
+      vals
+    );
+    if (!upd.rows[0]) {
+      res.status(404).json({ error: 'Review not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.delete('/reviews/:id', async (req: Request, res: Response, next: NextFunction) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid review ID.' });
+    return;
+  }
+  try {
+    const del = await query<{ id: string }>(
+      'DELETE FROM product_reviews WHERE id = $1 RETURNING id::text',
+      [id]
+    );
+    if (!del.rows[0]) {
+      res.status(404).json({ error: 'Review not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ==================== COUPONS & DISCOUNTS ====================
+
+const couponAdminSchema = z.object({
+  code: z
+    .string()
+    .trim()
+    .min(2, 'Coupon code must be at least 2 characters.')
+    .max(40)
+    .transform((v) => v.toUpperCase().replace(/[^A-Z0-9_-]/g, '')),
+  description: z.string().trim().max(240).nullable().optional().default(null),
+  discountType: z.enum(['percentage', 'fixed']),
+  discountValue: z.number().positive('Discount value must be greater than zero.'),
+  minOrderAmount: z.number().min(0).optional().default(0),
+  maxDiscountAmount: z.number().positive().nullable().optional().default(null),
+  usageLimit: z.number().int().positive().nullable().optional().default(null),
+  perUserLimit: z.number().int().positive().nullable().optional().default(null),
+  categoryId: z.number().int().positive().nullable().optional().default(null),
+  productId: z.number().int().positive().nullable().optional().default(null),
+  startsAt: z.string().trim().nullable().optional().default(null),
+  expiresAt: z.string().trim().nullable().optional().default(null),
+  isActive: z.boolean().optional().default(true),
+});
+
+async function resolveCouponScope(
+  categoryId: number | null | undefined,
+  productId: number | null | undefined
+): Promise<{ categoryId: number | null; productId: number | null; error?: string }> {
+  const cleanCatId = categoryId != null && categoryId > 0 ? categoryId : null;
+  const cleanProdId = productId != null && productId > 0 ? productId : null;
+
+  if (cleanProdId != null) {
+    const pRes = await query<{ id: number; category_id: number }>(
+      'SELECT id, category_id FROM products WHERE id = $1 LIMIT 1',
+      [cleanProdId]
+    );
+    const prod = pRes.rows[0];
+    if (!prod) {
+      return { categoryId: null, productId: null, error: 'Selected product was not found.' };
+    }
+    const prodCatId = Number(prod.category_id);
+    if (cleanCatId != null && cleanCatId !== prodCatId) {
+      return {
+        categoryId: null,
+        productId: null,
+        error: 'Selected product does not belong to the selected category.',
+      };
+    }
+    return { categoryId: prodCatId, productId: Number(prod.id) };
+  }
+
+  if (cleanCatId != null) {
+    const cRes = await query<{ id: number }>(
+      'SELECT id FROM categories WHERE id = $1 LIMIT 1',
+      [cleanCatId]
+    );
+    if (!cRes.rows[0]) {
+      return { categoryId: null, productId: null, error: 'Selected category was not found.' };
+    }
+    return { categoryId: Number(cRes.rows[0].id), productId: null };
+  }
+
+  return { categoryId: null, productId: null };
+}
+
+function parseOptionalIsoDate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return null;
+  return d.toISOString();
+}
+
+adminRouter.get('/coupons', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const q = typeof req.query.q === 'string' ? sanitizeText(req.query.q) : '';
+    const status = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (status === 'active') {
+      conditions.push(`cp.is_active = TRUE AND (cp.expires_at IS NULL OR cp.expires_at >= NOW())`);
+    } else if (status === 'inactive') {
+      conditions.push(`cp.is_active = FALSE`);
+    } else if (status === 'expired') {
+      conditions.push(`cp.expires_at IS NOT NULL AND cp.expires_at < NOW()`);
+    }
+    if (q) {
+      params.push(`%${q}%`);
+      const idx = params.length;
+      conditions.push(
+        `(cp.code ILIKE $${idx} OR COALESCE(cp.description, '') ILIKE $${idx} OR COALESCE(c.name, '') ILIKE $${idx} OR COALESCE(p.name, '') ILIKE $${idx})`
+      );
+    }
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const [listRes, statsRes] = await Promise.all([
+      query<{
+        id: string;
+        code: string;
+        description: string | null;
+        discount_type: 'percentage' | 'fixed';
+        discount_value: string;
+        min_order_amount: string;
+        max_discount_amount: string | null;
+        usage_limit: number | null;
+        used_count: number;
+        per_user_limit: number | null;
+        category_id: number | null;
+        category_name: string | null;
+        product_id: number | null;
+        product_name: string | null;
+        starts_at: string | null;
+        expires_at: string | null;
+        is_active: boolean;
+        created_at: string;
+        updated_at: string;
+      }>(
+        `
+        SELECT cp.id::text, cp.code, cp.description, cp.discount_type, cp.discount_value,
+               cp.min_order_amount, cp.max_discount_amount, cp.usage_limit, cp.used_count,
+               cp.per_user_limit, cp.category_id, c.name AS category_name,
+               cp.product_id, p.name AS product_name,
+               cp.starts_at, cp.expires_at, cp.is_active, cp.created_at, cp.updated_at
+        FROM coupons cp
+        LEFT JOIN categories c ON c.id = cp.category_id
+        LEFT JOIN products p ON p.id = cp.product_id
+        ${where}
+        ORDER BY cp.created_at DESC, cp.id DESC
+        LIMIT 200
+        `,
+        params
+      ),
+      query<{
+        total: string;
+        active: string;
+        expired: string;
+        total_redemptions: string;
+      }>(
+        `
+        SELECT
+          COUNT(*)::text AS total,
+          COUNT(*) FILTER (WHERE is_active = TRUE AND (expires_at IS NULL OR expires_at >= NOW()))::text AS active,
+          COUNT(*) FILTER (WHERE expires_at IS NOT NULL AND expires_at < NOW())::text AS expired,
+          COALESCE(SUM(used_count), 0)::text AS total_redemptions
+        FROM coupons
+        `
+      ),
+    ]);
+
+    const s = statsRes.rows[0];
+    res.json({
+      stats: {
+        total: Number(s?.total || 0),
+        active: Number(s?.active || 0),
+        expired: Number(s?.expired || 0),
+        totalRedemptions: Number(s?.total_redemptions || 0),
+      },
+      items: listRes.rows.map((c) => ({
+        id: Number(c.id),
+        code: c.code,
+        description: c.description,
+        discountType: c.discount_type,
+        discountValue: Number(c.discount_value),
+        minOrderAmount: Number(c.min_order_amount || 0),
+        maxDiscountAmount: c.max_discount_amount != null ? Number(c.max_discount_amount) : null,
+        usageLimit: c.usage_limit,
+        usedCount: Number(c.used_count || 0),
+        perUserLimit: c.per_user_limit,
+        categoryId: c.category_id != null ? Number(c.category_id) : null,
+        categoryName: c.category_name || null,
+        productId: c.product_id != null ? Number(c.product_id) : null,
+        productName: c.product_name || null,
+        startsAt: c.starts_at,
+        expiresAt: c.expires_at,
+        isActive: c.is_active,
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+adminRouter.post('/coupons', async (req: Request, res: Response, next: NextFunction) => {
+  const raw = { ...req.body };
+  raw.discountValue = Number(raw.discountValue);
+  raw.minOrderAmount = raw.minOrderAmount === '' || raw.minOrderAmount == null ? 0 : Number(raw.minOrderAmount);
+  raw.maxDiscountAmount =
+    raw.maxDiscountAmount === '' || raw.maxDiscountAmount == null
+      ? null
+      : Number(raw.maxDiscountAmount);
+  raw.usageLimit = raw.usageLimit === '' || raw.usageLimit == null ? null : Number(raw.usageLimit);
+  raw.perUserLimit =
+    raw.perUserLimit === '' || raw.perUserLimit == null ? null : Number(raw.perUserLimit);
+  raw.categoryId =
+    raw.categoryId === '' || raw.categoryId == null ? null : Number(raw.categoryId);
+  raw.productId =
+    raw.productId === '' || raw.productId == null ? null : Number(raw.productId);
+
+  const parsed = couponAdminSchema.safeParse(raw);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid coupon payload.' });
+    return;
+  }
+
+  const d = parsed.data;
+  if (d.code.length < 2) {
+    res.status(400).json({ error: 'Coupon code must contain at least 2 alphanumeric characters.' });
+    return;
+  }
+  if (d.discountType === 'percentage' && d.discountValue > 100) {
+    res.status(400).json({ error: 'Percentage discount cannot exceed 100%.' });
+    return;
+  }
+
+  const startsAtIso = parseOptionalIsoDate(d.startsAt);
+  const expiresAtIso = parseOptionalIsoDate(d.expiresAt);
+  if (startsAtIso && expiresAtIso && new Date(expiresAtIso) <= new Date(startsAtIso)) {
+    res.status(400).json({ error: 'Expiry date must be after start date.' });
+    return;
+  }
+
+  try {
+    const scope = await resolveCouponScope(d.categoryId, d.productId);
+    if (scope.error) {
+      res.status(400).json({ error: scope.error });
+      return;
+    }
+
+    const ins = await query<{ id: string }>(
+      `
+      INSERT INTO coupons (
+        code, description, discount_type, discount_value, min_order_amount,
+        max_discount_amount, usage_limit, per_user_limit, category_id, product_id,
+        starts_at, expires_at, is_active
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      RETURNING id::text
+      `,
+      [
+        d.code,
+        d.description ? sanitizeText(d.description) : null,
+        d.discountType,
+        d.discountValue,
+        d.minOrderAmount,
+        d.maxDiscountAmount,
+        d.usageLimit,
+        d.perUserLimit,
+        scope.categoryId,
+        scope.productId,
+        startsAtIso,
+        expiresAtIso,
+        d.isActive,
+      ]
+    );
+    res.status(201).json({ success: true, id: Number(ins.rows[0].id), code: d.code });
+  } catch (err) {
+    if (handlePgConstraintError(err, res)) return;
+    next(err);
+  }
+});
+
+adminRouter.patch('/coupons/:id', async (req: Request, res: Response, next: NextFunction) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid coupon ID.' });
+    return;
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  // Support lightweight status toggle
+  if (Object.keys(body).length === 1 && typeof body.isActive === 'boolean') {
+    try {
+      const upd = await query<{ id: string }>(
+        'UPDATE coupons SET is_active = $1, updated_at = NOW() WHERE id = $2 RETURNING id::text',
+        [body.isActive, id]
+      );
+      if (!upd.rows[0]) {
+        res.status(404).json({ error: 'Coupon not found.' });
+        return;
+      }
+      res.json({ success: true, id });
+    } catch (err) {
+      next(err);
+    }
+    return;
+  }
+
+  const raw = { ...body };
+  raw.discountValue = Number(raw.discountValue);
+  raw.minOrderAmount = raw.minOrderAmount === '' || raw.minOrderAmount == null ? 0 : Number(raw.minOrderAmount);
+  raw.maxDiscountAmount =
+    raw.maxDiscountAmount === '' || raw.maxDiscountAmount == null
+      ? null
+      : Number(raw.maxDiscountAmount);
+  raw.usageLimit = raw.usageLimit === '' || raw.usageLimit == null ? null : Number(raw.usageLimit);
+  raw.perUserLimit =
+    raw.perUserLimit === '' || raw.perUserLimit == null ? null : Number(raw.perUserLimit);
+  raw.categoryId =
+    raw.categoryId === '' || raw.categoryId == null ? null : Number(raw.categoryId);
+  raw.productId =
+    raw.productId === '' || raw.productId == null ? null : Number(raw.productId);
+
+  const parsed = couponAdminSchema.safeParse(raw);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid coupon update payload.' });
+    return;
+  }
+
+  const d = parsed.data;
+  if (d.code.length < 2) {
+    res.status(400).json({ error: 'Coupon code must contain at least 2 alphanumeric characters.' });
+    return;
+  }
+  if (d.discountType === 'percentage' && d.discountValue > 100) {
+    res.status(400).json({ error: 'Percentage discount cannot exceed 100%.' });
+    return;
+  }
+
+  const startsAtIso = parseOptionalIsoDate(d.startsAt);
+  const expiresAtIso = parseOptionalIsoDate(d.expiresAt);
+  if (startsAtIso && expiresAtIso && new Date(expiresAtIso) <= new Date(startsAtIso)) {
+    res.status(400).json({ error: 'Expiry date must be after start date.' });
+    return;
+  }
+
+  try {
+    const scope = await resolveCouponScope(d.categoryId, d.productId);
+    if (scope.error) {
+      res.status(400).json({ error: scope.error });
+      return;
+    }
+
+    const upd = await query<{ id: string }>(
+      `
+      UPDATE coupons
+      SET code = $1, description = $2, discount_type = $3, discount_value = $4,
+          min_order_amount = $5, max_discount_amount = $6, usage_limit = $7,
+          per_user_limit = $8, category_id = $9, product_id = $10,
+          starts_at = $11, expires_at = $12, is_active = $13,
+          updated_at = NOW()
+      WHERE id = $14
+      RETURNING id::text
+      `,
+      [
+        d.code,
+        d.description ? sanitizeText(d.description) : null,
+        d.discountType,
+        d.discountValue,
+        d.minOrderAmount,
+        d.maxDiscountAmount,
+        d.usageLimit,
+        d.perUserLimit,
+        scope.categoryId,
+        scope.productId,
+        startsAtIso,
+        expiresAtIso,
+        d.isActive,
+        id,
+      ]
+    );
+    if (!upd.rows[0]) {
+      res.status(404).json({ error: 'Coupon not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    if (handlePgConstraintError(err, res)) return;
+    next(err);
+  }
+});
+
+adminRouter.delete('/coupons/:id', async (req: Request, res: Response, next: NextFunction) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid coupon ID.' });
+    return;
+  }
+  try {
+    const del = await query<{ id: string }>(
+      'DELETE FROM coupons WHERE id = $1 RETURNING id::text',
+      [id]
+    );
+    if (!del.rows[0]) {
+      res.status(404).json({ error: 'Coupon not found.' });
+      return;
+    }
+    res.json({ success: true, id });
+  } catch (err) {
+    next(err);
+  }
+});
+
+
+
 adminRouter.post('/settings/test-email', async (req: Request, res: Response) => {
   try {
     const rawTo = typeof req.body?.to === 'string' ? sanitizeText(req.body.to) : '';

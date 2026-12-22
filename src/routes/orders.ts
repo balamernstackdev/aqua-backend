@@ -9,6 +9,11 @@ import { getSessionFromRequest } from '../utils/auth';
 import { normalizeMobile, sanitizeMultiline, sanitizeText } from '../utils/sanitize';
 import { getOrdersPaymentsSettings, getResolvedRazorpayCredentials } from '../services/settings';
 import { notifyOrderCreated, notifyOrderPaymentEvent } from '../services/notifications';
+import {
+  CouponError,
+  evaluateCouponForOrder,
+  incrementCouponUsage,
+} from '../services/coupons';
 import { invalidateCatalogueCache } from '../utils/catalogueCache';
 
 export const ordersRouter = Router();
@@ -58,6 +63,7 @@ const baseCheckoutSchema = z.object({
   pincode: z.string().trim().min(4, 'Please enter a valid PIN / postal code.').max(20),
   companyName: z.string().trim().max(160).optional().default(''),
   gstNumber: z.string().trim().max(30).optional().default(''),
+  couponCode: z.string().trim().max(40).optional().default(''),
   notes: z.string().trim().max(1000).optional().default(''),
   items: z.array(orderItemSchema).min(1, 'Your cart is empty. Add at least one product before checkout.'),
 });
@@ -86,6 +92,7 @@ const cancelRazorpaySchema = z.object({
 
 interface ResolvedOrderItem {
   productId: number | null;
+  categoryId: number | null;
   variantId: number | null;
   variantLabel: string | null;
   productSlug: string;
@@ -230,10 +237,11 @@ async function resolveOrderItemsAndSubtotal(
   for (const item of items) {
     const prodRes = await client.query<{
       id: number;
+      category_id: number;
       name: string;
       sku: string | null;
       unit_price: string | null;
-    }>('SELECT id, name, sku, unit_price FROM products WHERE slug = $1 LIMIT 1', [
+    }>('SELECT id, category_id, name, sku, unit_price FROM products WHERE slug = $1 LIMIT 1', [
       sanitizeText(item.productSlug),
     ]);
 
@@ -288,6 +296,7 @@ async function resolveOrderItemsAndSubtotal(
 
     resolvedItems.push({
       productId: found?.id ?? null,
+      categoryId: found?.category_id != null ? Number(found.category_id) : null,
       variantId: resolvedVariantId,
       variantLabel: resolvedVariantLabel,
       productSlug: sanitizeText(item.productSlug),
@@ -311,21 +320,36 @@ async function insertOrderWithItems(
     paymentMethod: 'cod' | 'b2b_invoice' | 'razorpay';
     paymentStatus: 'pending' | 'cod_due';
     computedSubtotal: number | null;
+    couponId?: number | null;
+    couponCode?: string | null;
+    discountAmount?: number;
     resolvedItems: ResolvedOrderItem[];
     razorpayOrderId?: string | null;
   }
 ): Promise<{ id: number; order_number: string; created_at: string }> {
-  const { orderNumber, userId, data, paymentMethod, paymentStatus, computedSubtotal, resolvedItems, razorpayOrderId } =
-    params;
+  const {
+    orderNumber,
+    userId,
+    data,
+    paymentMethod,
+    paymentStatus,
+    computedSubtotal,
+    couponId,
+    couponCode,
+    discountAmount,
+    resolvedItems,
+    razorpayOrderId,
+  } = params;
 
   const orderRes = await client.query<{ id: number; order_number: string; created_at: string }>(
     `
     INSERT INTO orders (
       order_number, user_id, customer_name, customer_email, mobile_number,
       shipping_address, city_area, pincode, company_name, gst_number,
-      payment_method, payment_status, order_status, subtotal_amount, notes, razorpay_order_id
+      payment_method, payment_status, order_status, subtotal_amount, notes, razorpay_order_id,
+      coupon_id, coupon_code, discount_amount
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'placed', $13, $14, $15)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'placed', $13, $14, $15, $16, $17, $18)
     RETURNING id, order_number, created_at
     `,
     [
@@ -344,6 +368,9 @@ async function insertOrderWithItems(
       computedSubtotal,
       data.notes ? sanitizeMultiline(data.notes) : null,
       razorpayOrderId ?? null,
+      couponId ?? null,
+      couponCode ?? null,
+      discountAmount ?? 0,
     ]
   );
 
@@ -490,6 +517,30 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
     await client.query('BEGIN');
 
     const { resolvedItems, computedSubtotal } = await resolveOrderItemsAndSubtotal(client, data.items);
+
+    let appliedCoupon: Awaited<ReturnType<typeof evaluateCouponForOrder>> | null = null;
+    if (data.couponCode && data.couponCode.trim()) {
+      if (computedSubtotal == null || computedSubtotal <= 0) {
+        await client.query('ROLLBACK');
+        res.status(400).json({ error: 'Coupons can only be applied when all cart items have verified pricing.' });
+        return;
+      }
+      appliedCoupon = await evaluateCouponForOrder({
+        code: data.couponCode,
+        subtotal: computedSubtotal,
+        items: resolvedItems.map((it) => ({
+          productId: it.productId,
+          categoryId: it.categoryId,
+          lineTotal: it.lineTotal,
+        })),
+        userId: session?.userId ?? null,
+        mobileNumber: data.mobileNumber,
+        client,
+        forUpdate: true,
+      });
+    }
+
+    const finalOrderTotal = appliedCoupon ? appliedCoupon.finalTotal : computedSubtotal;
     const orderNumber = generateOrderNumber();
     const paymentStatus = data.paymentMethod === 'cod' ? 'cod_due' : 'pending';
 
@@ -499,9 +550,16 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
       data,
       paymentMethod: data.paymentMethod,
       paymentStatus,
-      computedSubtotal,
+      computedSubtotal: finalOrderTotal,
+      couponId: appliedCoupon?.couponId ?? null,
+      couponCode: appliedCoupon?.code ?? null,
+      discountAmount: appliedCoupon?.discountAmount ?? 0,
       resolvedItems,
     });
+
+    if (appliedCoupon) {
+      await incrementCouponUsage(client, appliedCoupon.couponId);
+    }
 
     await client.query('COMMIT');
 
@@ -513,7 +571,7 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
       orderNumber: createdOrder.order_number,
       paymentMethod: data.paymentMethod,
       paymentStatus,
-      subtotalAmount: computedSubtotal,
+      subtotalAmount: finalOrderTotal,
     });
 
     res.status(201).json({
@@ -525,7 +583,9 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
         paymentMethod: data.paymentMethod,
         paymentStatus,
         orderStatus: 'placed',
-        subtotalAmount: computedSubtotal,
+        subtotalAmount: finalOrderTotal,
+        couponCode: appliedCoupon?.code ?? null,
+        discountAmount: appliedCoupon?.discountAmount ?? 0,
         itemCount: resolvedItems.reduce((sum, i) => sum + i.quantity, 0),
         createdAt: createdOrder.created_at,
       },
@@ -536,6 +596,10 @@ ordersRouter.post('/', orderLimiter, async (req: Request, res: Response, next: N
     });
   } catch (err) {
     await client.query('ROLLBACK');
+    if (err instanceof CouponError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
     next(err);
   } finally {
     client.release();
@@ -593,7 +657,34 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
       return;
     }
 
-    const amountInPaise = Math.round(computedSubtotal * 100);
+    let appliedCoupon: Awaited<ReturnType<typeof evaluateCouponForOrder>> | null = null;
+    if (data.couponCode && data.couponCode.trim()) {
+      try {
+        appliedCoupon = await evaluateCouponForOrder({
+          code: data.couponCode,
+          subtotal: computedSubtotal,
+          items: resolvedItems.map((it) => ({
+            productId: it.productId,
+            categoryId: it.categoryId,
+            lineTotal: it.lineTotal,
+          })),
+          userId: session?.userId ?? null,
+          mobileNumber: data.mobileNumber,
+          client,
+          forUpdate: true,
+        });
+      } catch (couponErr) {
+        await client.query('ROLLBACK');
+        if (couponErr instanceof CouponError) {
+          res.status(couponErr.statusCode).json({ error: couponErr.message });
+          return;
+        }
+        throw couponErr;
+      }
+    }
+
+    const finalPayableAmount = appliedCoupon ? appliedCoupon.finalTotal : computedSubtotal;
+    const amountInPaise = Math.round(finalPayableAmount * 100);
     if (!Number.isInteger(amountInPaise) || amountInPaise < 100) {
       await client.query('ROLLBACK');
       res.status(400).json({
@@ -646,7 +737,10 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
       data,
       paymentMethod: 'razorpay',
       paymentStatus: 'pending',
-      computedSubtotal,
+      computedSubtotal: finalPayableAmount,
+      couponId: appliedCoupon?.couponId ?? null,
+      couponCode: appliedCoupon?.code ?? null,
+      discountAmount: appliedCoupon?.discountAmount ?? 0,
       resolvedItems,
       razorpayOrderId: rzpPayload.id,
     });
@@ -663,7 +757,9 @@ ordersRouter.post('/razorpay/create', orderLimiter, async (req: Request, res: Re
         paymentMethod: 'razorpay',
         paymentStatus: 'pending',
         orderStatus: 'placed',
-        subtotalAmount: computedSubtotal,
+        subtotalAmount: finalPayableAmount,
+        couponCode: appliedCoupon?.code ?? null,
+        discountAmount: appliedCoupon?.discountAmount ?? 0,
         currency: 'INR',
         itemCount: resolvedItems.reduce((sum, i) => sum + i.quantity, 0),
         createdAt: createdOrder.created_at,
@@ -711,9 +807,10 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
       subtotal_amount: string | null;
       razorpay_order_id: string | null;
       razorpay_payment_id: string | null;
+      coupon_id: string | null;
     }>(
       `
-      SELECT id, user_id, customer_email, customer_name, order_number, payment_status, order_status, subtotal_amount, razorpay_order_id, razorpay_payment_id
+      SELECT id, user_id, customer_email, customer_name, order_number, payment_status, order_status, subtotal_amount, razorpay_order_id, razorpay_payment_id, coupon_id::text
       FROM orders
       WHERE order_number = $1 AND razorpay_order_id = $2
       LIMIT 1
@@ -825,6 +922,9 @@ ordersRouter.post('/razorpay/verify', orderLimiter, async (req: Request, res: Re
         [sanitizeText(razorpay_payment_id), sanitizeText(razorpay_signature), existing.id]
       );
       updated = updRes.rows[0];
+      if (existing.coupon_id) {
+        await incrementCouponUsage(client, Number(existing.coupon_id));
+      }
       await client.query('COMMIT');
       invalidateCatalogueCache();
       void notifyOrderPaymentEvent({
@@ -1078,9 +1178,10 @@ ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: 
       order_status: string;
       subtotal_amount: string | null;
       razorpay_payment_id: string | null;
+      coupon_id: string | null;
     }>(
       `
-      SELECT id, user_id, customer_email, customer_name, order_number, payment_status, order_status, subtotal_amount, razorpay_payment_id
+      SELECT id, user_id, customer_email, customer_name, order_number, payment_status, order_status, subtotal_amount, razorpay_payment_id, coupon_id::text
       FROM orders
       WHERE razorpay_order_id = $1
       LIMIT 1
@@ -1169,6 +1270,9 @@ ordersRouter.post('/razorpay/callback', orderLimiter, async (req: Request, res: 
         [sanitizeText(razorpayPaymentId), sanitizeText(razorpaySignature), existing.id]
       );
       updated = updRes.rows[0];
+      if (existing.coupon_id) {
+        await incrementCouponUsage(client, Number(existing.coupon_id));
+      }
       await client.query('COMMIT');
     } catch (txErr) {
       await client.query('ROLLBACK');
