@@ -3,7 +3,7 @@ interface CacheEntry<T> {
   expiresAt: number;
 }
 
-const DEFAULT_TTL_MS = 2 * 60 * 1000;
+const DEFAULT_TTL_MS = 10 * 60 * 1000;
 const cacheStore = new Map<string, CacheEntry<unknown>>();
 const inFlightLoads = new Map<string, Promise<unknown>>();
 let cacheGeneration = 0;
