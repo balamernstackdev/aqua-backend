@@ -574,6 +574,11 @@ adminRouter.get('/products', async (req: Request, res: Response, next: NextFunct
       conditions.push('p.is_active = TRUE');
     } else if (status === 'inactive') {
       conditions.push('p.is_active = FALSE');
+    } else if (status === 'featured') {
+      conditions.push('p.is_featured = TRUE');
+    }
+    if (req.query.featured === 'true') {
+      conditions.push('p.is_featured = TRUE');
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
