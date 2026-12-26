@@ -9,7 +9,7 @@ export const enquiriesRouter = Router();
 
 const enquiryLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 25,
+  max: 10,
   standardHeaders: true,
   legacyHeaders: false,
   message: {
@@ -62,11 +62,21 @@ const enquirySchema = z.object({
     .optional()
     .default(''),
   sourcePage: z.string().trim().max(300).optional(),
+  website: z.string().max(200).optional(), // Hidden honeypot field for spam bots
 });
 
 // POST /api/enquiries
 enquiriesRouter.post('/', enquiryLimiter, async (req: Request, res: Response, next: NextFunction) => {
   try {
+    // Silent honeypot trap: real users never fill the hidden `website` input
+    if (typeof req.body?.website === 'string' && req.body.website.trim().length > 0) {
+      res.status(201).json({
+        message: 'Thank you! Your enquiry has been received.',
+        enquiry: { id: 0 },
+      });
+      return;
+    }
+
     const parsed = enquirySchema.safeParse(req.body);
     if (!parsed.success) {
       const fieldErrors: Record<string, string> = {};

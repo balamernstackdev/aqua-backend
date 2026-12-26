@@ -84,7 +84,12 @@ export function parseCookieHeader(cookieHeader?: string): Record<string, string>
     if (idx === -1) continue;
     const key = part.slice(0, idx).trim();
     const val = part.slice(idx + 1).trim();
-    if (key) map[key] = decodeURIComponent(val);
+    if (!key) continue;
+    try {
+      map[key] = decodeURIComponent(val);
+    } catch {
+      map[key] = val;
+    }
   }
   return map;
 }

@@ -114,7 +114,8 @@ reviewsRouter.get('/product/:slug', async (req: Request, res: Response, next: Ne
       return;
     }
 
-    const [reviewsRes, statsRes] = await Promise.all([
+    const session = getSessionFromRequest(req);
+    const [reviewsRes, statsRes, purchaseRes] = await Promise.all([
       query<{
         id: string;
         reviewer_name: string;
@@ -158,10 +159,28 @@ reviewsRouter.get('/product/:slug', async (req: Request, res: Response, next: Ne
         `,
         [product.id]
       ),
+      session?.userId
+        ? query<{ exists_flag: boolean }>(
+            `
+            SELECT EXISTS (
+              SELECT 1
+              FROM orders o
+              INNER JOIN order_items oi ON oi.order_id = o.id
+              WHERE o.user_id = $1
+                AND oi.product_id = $2
+                AND o.order_status <> 'cancelled'
+                AND NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
+            ) AS exists_flag
+            `,
+            [session.userId, product.id]
+          )
+        : Promise.resolve({ rows: [{ exists_flag: false }] }),
     ]);
 
     const s = statsRes.rows[0];
+    const canReview = Boolean(purchaseRes.rows[0]?.exists_flag);
     res.json({
+      canReview,
       summary: {
         totalReviews: Number(s?.total_reviews || 0),
         averageRating: s?.avg_rating != null ? Number(s.avg_rating) : 0,
@@ -223,24 +242,34 @@ reviewsRouter.post(
       }
 
       const session = getSessionFromRequest(req);
-      let isVerifiedPurchase = false;
+      if (!session?.userId) {
+        res.status(401).json({
+          error: 'Only verified buyers can submit a review. Please sign in with the account used to purchase this product.',
+        });
+        return;
+      }
 
-      if (session?.userId) {
-        const orderCheck = await query<{ exists_flag: boolean }>(
-          `
-          SELECT EXISTS (
-            SELECT 1
-            FROM orders o
-            INNER JOIN order_items oi ON oi.order_id = o.id
-            WHERE o.user_id = $1
-              AND oi.product_id = $2
-              AND o.order_status <> 'cancelled'
-              AND NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
-          ) AS exists_flag
-          `,
-          [session.userId, product.id]
-        );
-        isVerifiedPurchase = Boolean(orderCheck.rows[0]?.exists_flag);
+      const orderCheck = await query<{ exists_flag: boolean }>(
+        `
+        SELECT EXISTS (
+          SELECT 1
+          FROM orders o
+          INNER JOIN order_items oi ON oi.order_id = o.id
+          WHERE o.user_id = $1
+            AND oi.product_id = $2
+            AND o.order_status <> 'cancelled'
+            AND NOT (o.payment_method = 'razorpay' AND o.payment_status IN ('pending', 'failed', 'cancelled'))
+        ) AS exists_flag
+        `,
+        [session.userId, product.id]
+      );
+      const isVerifiedPurchase = Boolean(orderCheck.rows[0]?.exists_flag);
+
+      if (!isVerifiedPurchase) {
+        res.status(403).json({
+          error: 'Only customers who have purchased this product can submit a review.',
+        });
+        return;
       }
 
       const d = parsed.data;

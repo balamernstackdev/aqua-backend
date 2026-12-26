@@ -478,6 +478,8 @@ ordersRouter.get('/payment-config', async (_req: Request, res: Response) => {
 
   res.json({
     razorpayEnabled: rzpCreds.configured && orderSettings.razorpayEnabled,
+    razorpayKeyId:
+      rzpCreds.configured && orderSettings.razorpayEnabled ? rzpCreds.keyId : null,
     codEnabled: orderSettings.codEnabled,
     b2bInvoiceEnabled: orderSettings.b2bInvoiceEnabled,
     codInstructions: orderSettings.codInstructions || null,
